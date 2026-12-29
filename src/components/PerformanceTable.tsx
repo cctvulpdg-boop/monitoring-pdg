@@ -1,15 +1,32 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { OfficerPerformance } from '../types';
-import { Users, ChevronRight, TrendingUp, Download } from 'lucide-react';
-import * as XLSX from 'xlsx';
+import { Users, ChevronLeft, ChevronRight, TrendingUp, Download } from 'lucide-react';
+import { exportAoaToXlsx } from '../lib/xlsxExport.ts';
 
 interface PerformanceTableProps {
   data: OfficerPerformance[];
   onDetailClick: (type: 'WO' | 'PO', name: string, isCctv: boolean) => void;
 }
 
+const PAGE_SIZE = 25;
+
 export const PerformanceTable: React.FC<PerformanceTableProps> = ({ data, onDetailClick }) => {
-  const handleExportExcel = () => {
+  const [currentPage, setCurrentPage] = useState(1);
+  const [showAll, setShowAll] = useState(false);
+
+  const totalPages = Math.max(1, Math.ceil(data.length / PAGE_SIZE));
+
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [data.length]);
+
+  const safePage = Math.min(currentPage, totalPages);
+  const startIdx = (safePage - 1) * PAGE_SIZE;
+  const visibleData = showAll ? data : data.slice(startIdx, startIdx + PAGE_SIZE);
+  const displayStart = data.length === 0 ? 0 : (showAll ? 1 : startIdx + 1);
+  const displayEnd = showAll ? data.length : Math.min(startIdx + PAGE_SIZE, data.length);
+
+  const handleExportExcel = async () => {
     if (!data || data.length === 0) return;
 
     const headers = [
@@ -54,23 +71,24 @@ export const PerformanceTable: React.FC<PerformanceTableProps> = ({ data, onDeta
       ];
     });
 
-    const ws = XLSX.utils.aoa_to_sheet([headers, ...rows]);
-    ws['!cols'] = [
-      { wch: 30 },
-      { wch: 20 },
-      { wch: 16 },
-      { wch: 12 },
-      { wch: 12 },
-      { wch: 10 },
-      { wch: 12 },
-      { wch: 12 },
-      { wch: 10 },
-      { wch: 12 }
-    ];
-
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, 'Kinerja Petugas');
-    XLSX.writeFile(wb, `Kinerja_Petugas_${new Date().toISOString().slice(0, 10)}.xlsx`);
+    await exportAoaToXlsx({
+      headers,
+      rows,
+      sheetName: 'Kinerja Petugas',
+      fileName: `Kinerja_Petugas_${new Date().toISOString().slice(0, 10)}.xlsx`,
+      colWidths: [
+        { wch: 30 },
+        { wch: 20 },
+        { wch: 16 },
+        { wch: 12 },
+        { wch: 12 },
+        { wch: 10 },
+        { wch: 12 },
+        { wch: 12 },
+        { wch: 10 },
+        { wch: 12 }
+      ]
+    });
   };
 
   return (
@@ -116,7 +134,7 @@ export const PerformanceTable: React.FC<PerformanceTableProps> = ({ data, onDeta
             </tr>
           </thead>
           <tbody>
-            {data.map((item, i) => {
+            {visibleData.map((item, i) => {
               const woVal = parseFloat(item.persenWo) || 0;
               const poVal = parseFloat(item.persenPo) || 0;
               const hasWo = item.jumlahWoTotal > 0;
@@ -170,11 +188,47 @@ export const PerformanceTable: React.FC<PerformanceTableProps> = ({ data, onDeta
         </table>
       </div>
 
-      <div className="bg-gray-50 p-3 flex items-center justify-center border-t border-gray-100">
-        <button className="text-[10px] font-black text-brand-primary tracking-widest uppercase flex items-center gap-2 hover:opacity-70 transition-opacity">
-          LIHAT SEMUA CATATAN KINERJA
-          <ChevronRight size={14} />
-        </button>
+      <div className="bg-gray-50 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-gray-100">
+        <span className="text-[10px] font-bold text-gray-500 uppercase tracking-wider">
+          Menampilkan {displayStart}–{displayEnd} dari {data.length} petugas
+        </span>
+        <div className="flex items-center gap-3">
+          {!showAll && totalPages > 1 && (
+            <div className="flex items-center gap-1.5">
+              <button
+                onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                disabled={safePage === 1}
+                className="p-1 rounded border border-gray-200 bg-white text-brand-primary disabled:opacity-30 hover:bg-gray-100 transition-colors cursor-pointer disabled:cursor-default"
+                aria-label="Halaman sebelumnya"
+              >
+                <ChevronLeft size={14} />
+              </button>
+              <span className="text-[10px] font-black text-brand-primary min-w-[42px] text-center">
+                {safePage}/{totalPages}
+              </span>
+              <button
+                onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                disabled={safePage === totalPages}
+                className="p-1 rounded border border-gray-200 bg-white text-brand-primary disabled:opacity-30 hover:bg-gray-100 transition-colors cursor-pointer disabled:cursor-default"
+                aria-label="Halaman berikutnya"
+              >
+                <ChevronRight size={14} />
+              </button>
+            </div>
+          )}
+          {data.length > PAGE_SIZE && (
+            <button
+              onClick={() => {
+                setShowAll((prev) => !prev);
+                setCurrentPage(1);
+              }}
+              className="text-[10px] font-black text-brand-primary tracking-widest uppercase flex items-center gap-1 hover:opacity-70 transition-opacity cursor-pointer"
+            >
+              {showAll ? 'TAMPILKAN PER HALAMAN' : 'LIHAT SEMUA'}
+              <ChevronRight size={14} />
+            </button>
+          )}
+        </div>
       </div>
     </div>
   );

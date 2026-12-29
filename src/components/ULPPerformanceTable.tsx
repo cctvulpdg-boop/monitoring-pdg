@@ -1,7 +1,7 @@
 import React from 'react';
 import { ULPPerformance } from '../types';
 import { Building2, TrendingUp, Download } from 'lucide-react';
-import * as XLSX from 'xlsx';
+import { exportAoaToXlsx } from '../lib/xlsxExport.ts';
 
 interface ULPPerformanceTableProps {
   data: ULPPerformance[];
@@ -9,7 +9,7 @@ interface ULPPerformanceTableProps {
 }
 
 export const ULPPerformanceTable: React.FC<ULPPerformanceTableProps> = ({ data, onDetailClick }) => {
-  const handleExportExcel = () => {
+  const handleExportExcel = async () => {
     if (!data || data.length === 0) return;
 
     const headers = [
@@ -50,21 +50,22 @@ export const ULPPerformanceTable: React.FC<ULPPerformanceTableProps> = ({ data, 
       ];
     });
 
-    const ws = XLSX.utils.aoa_to_sheet([headers, ...rows]);
-    ws['!cols'] = [
-      { wch: 25 },
-      { wch: 12 },
-      { wch: 12 },
-      { wch: 10 },
-      { wch: 12 },
-      { wch: 12 },
-      { wch: 10 },
-      { wch: 12 }
-    ];
-
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, 'Rekap Kinerja ULP');
-    XLSX.writeFile(wb, `Rekapitulasi_Kinerja_ULP_${new Date().toISOString().slice(0, 10)}.xlsx`);
+    await exportAoaToXlsx({
+      headers,
+      rows,
+      sheetName: 'Rekap Kinerja ULP',
+      fileName: `Rekapitulasi_Kinerja_ULP_${new Date().toISOString().slice(0, 10)}.xlsx`,
+      colWidths: [
+        { wch: 25 },
+        { wch: 12 },
+        { wch: 12 },
+        { wch: 10 },
+        { wch: 12 },
+        { wch: 12 },
+        { wch: 10 },
+        { wch: 12 }
+      ]
+    });
   };
 
   return (

@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useRef } from 'react';
+import React, { Suspense, lazy, useEffect, useState, useRef, useMemo } from 'react';
 import { Header } from './components/Header.tsx';
 import { SubHeader } from './components/SubHeader.tsx';
 import { WOUP3Card } from './components/WOUP3Card.tsx';
@@ -9,13 +9,35 @@ import { PerformanceTable } from './components/PerformanceTable.tsx';
 import { ULPPerformanceTable } from './components/ULPPerformanceTable.tsx';
 import { ReguPerformanceTable } from './components/ReguPerformanceTable.tsx';
 import { DetailModal } from './components/DetailModal.tsx';
-import { OverSLAPage } from './components/OverSLAPage.tsx';
-import { RatingPage } from './components/RatingPage.tsx';
-import { AnomaliPage } from './components/AnomaliPage.tsx';
+import { DashboardSkeleton } from './components/DashboardSkeleton.tsx';
 import { GoogleSheetsService } from './services/googleSheetsService.ts';
+import {
+  cleanName,
+  isCctv as checkIsCctv,
+  normalizeReguKey,
+  normalizeUniqueId,
+  parseNumericValue,
+} from './lib/dataRules.ts';
 import { DashboardData } from './types';
 import { motion, AnimatePresence } from 'motion/react';
-import { Loader2 } from 'lucide-react';
+import { AlertTriangle, Loader2, RefreshCw } from 'lucide-react';
+
+const OverSLAPage = lazy(() =>
+  import('./components/OverSLAPage.tsx').then((m) => ({ default: m.OverSLAPage }))
+);
+const RatingPage = lazy(() =>
+  import('./components/RatingPage.tsx').then((m) => ({ default: m.RatingPage }))
+);
+const AnomaliPage = lazy(() =>
+  import('./components/AnomaliPage.tsx').then((m) => ({ default: m.AnomaliPage }))
+);
+
+const LazyTabFallback = () => (
+  <div className="min-h-[420px] flex flex-col items-center justify-center gap-3 text-brand-primary">
+    <Loader2 className="w-8 h-8 animate-spin text-brand-secondary" />
+    <span className="text-[11px] font-black tracking-widest uppercase">MEMUAT HALAMAN...</span>
+  </div>
+);
 
 export default function App() {
   const [data, setData] = useState<DashboardData | null>(null);
@@ -44,6 +66,14 @@ export default function App() {
   const [modalRows, setModalRows] = useState<any[][]>([]);
   const latestRequestIdRef = useRef(0);
   const hasDataRef = useRef(false);
+  const isNetworkFetchingRef = useRef(false);
+  const lastFingerprintRef = useRef<string>("");
+  const filtersRef = useRef({ startDate, endDate, selectedUlp });
+  const mountedFilterInitRef = useRef(false);
+
+  useEffect(() => {
+    filtersRef.current = { startDate, endDate, selectedUlp };
+  }, [startDate, endDate, selectedUlp]);
   
   // Clear filter when changing tabs since the filter source (ULP vs Posko) changes
   useEffect(() => {
@@ -65,17 +95,8 @@ export default function App() {
       return 0;
     };
 
-    const cleanUlp = (name: any) => {
-      if (!name) return "";
-      return String(name).toUpperCase()
-        .replace(/^POSKO ULP\s+/i, "")
-        .replace(/^ULP\s+/i, "")
-        .replace(/^POSKO\s+/i, "")
-        .replace(/\s+/g, "")
-        .trim();
-    };
-
-    const targetUlp = selectedUlp ? cleanUlp(selectedUlp) : "";
+    const targetUlp = selectedUlp ? normalizeReguKey(selectedUlp) : "";
+    const cleanUlp = normalizeReguKey;
 
     const filteredTotalWoPlnMobileList = selectedUlp
       ? data.rating.totalWoPlnMobileList.filter(row => cleanUlp(row[3]) === targetUlp)
@@ -202,42 +223,32 @@ export default function App() {
     return data.allUlps || [];
   }, [data]);
 
+  // Memoized Map index for O(1) officer -> ULP lookups in detail modal
+  const officerToUlpMap = useMemo(() => {
+    const map = new Map<string, string>();
+    if (!data) return map;
+    data.officerPerformance.forEach((op) => {
+      map.set(cleanName(op.name), normalizeReguKey(op.ulp));
+    });
+    return map;
+  }, [data]);
+
   const handleDetailClick = (type: 'WO' | 'PO', identifier: string, isUlp: boolean, isCctv: boolean, isRegu = false) => {
     if (!data) return;
 
-    const cleanUlp = (name: any) => {
-      if (!name) return "";
-      return String(name).toUpperCase()
-        .replace(/^POSKO ULP\s+/i, "")
-        .replace(/^ULP\s+/i, "")
-        .replace(/^POSKO\s+/i, "")
-        .replace(/\s+/g, "")
-        .trim();
-    };
-
-    const cleanName = (str: any) => {
-      return String(str || "").trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
-    };
-
+    const cleanUlp = normalizeReguKey;
     const headers = type === 'WO' ? data.woHeaders : data.poHeaders;
     const rawRows = isRegu
       ? (type === 'WO' ? (data.allWoRows || data.rawWoRows) : (data.allPoRows || data.rawPoRows))
       : (type === 'WO' ? data.rawWoRows : data.rawPoRows);
     const indices = type === 'WO' ? data.woIndices : data.poIndices;
 
-    // Build officer to ULP map for fallback
-    const officerToUlpMap = new Map<string, string>();
-    data.officerPerformance.forEach(op => {
-      officerToUlpMap.set(cleanName(op.name), cleanUlp(op.ulp));
-    });
-
     let filteredRows = rawRows;
 
-    // 1. Filter by CCTV if requested
+    // 1. Filter by CCTV if requested (unified rule)
     if (isCctv) {
       filteredRows = filteredRows.filter(row => {
-        const cctvVal = String(row[indices.cctv] || '').toUpperCase();
-        return cctvVal.includes('CCTV');
+        return indices.cctv !== -1 && checkIsCctv(row[indices.cctv]);
       });
     }
 
@@ -261,7 +272,7 @@ export default function App() {
         let rowUlp = "";
         if (indices.ulp !== -1 && indices.ulp < row.length && row[indices.ulp]) {
           rowUlp = cleanUlp(row[indices.ulp]);
-        } else {
+        } else if (indices.name !== -1) {
           // Fallback to officer mapping
           const rowName = cleanName(row[indices.name]);
           rowUlp = officerToUlpMap.get(rowName) || "";
@@ -274,13 +285,14 @@ export default function App() {
     } else {
       const targetName = cleanName(identifier);
       filteredRows = filteredRows.filter(row => {
+        if (indices.name === -1) return false;
         const rowName = cleanName(row[indices.name]);
         return rowName === targetName;
       });
       setModalTitle(`DETAIL DATA ${type}${isCctv ? ' (CCTV)' : ''} - PETUGAS: ${identifier}`);
     }
 
-    // 3. De-duplicate filteredRows by unique ID EXCEPT for Petugas (since officer performance stats count raw activity records)
+    // 3. De-duplicate filteredRows by unified unique ID EXCEPT for Petugas (since officer performance stats count raw activity records)
     if (isUlp || identifier === "UP3" || identifier === "ALL") {
       let idIdx = -1;
       if (type === 'WO') {
@@ -288,7 +300,7 @@ export default function App() {
         if (idIdx === -1) {
           idIdx = headers.findIndex(h => {
             const s = String(h || "").toLowerCase();
-            return s.includes("laporan") || s.includes("apkt") || s.includes("id");
+            return (s.includes("no") && s.includes("lap")) || s.includes("id laporan") || s.includes("laporan id") || s.includes("apkt");
           });
         }
       } else {
@@ -296,12 +308,8 @@ export default function App() {
         if (idIdx === -1) {
           idIdx = headers.findIndex(h => {
             const s = String(h || "").toLowerCase();
-            return s.includes("tugas") || s.includes("id");
+            return (s.includes("no") && s.includes("tug")) || s.includes("task id") || s.includes("id tugas");
           });
-        }
-        if (idIdx === -1) {
-          // Fallback: search for standard poCols[3] position (usually at column index 4)
-          idIdx = 4;
         }
       }
 
@@ -309,7 +317,7 @@ export default function App() {
         const uniqueMap = new Map<string, any[]>();
         filteredRows.forEach(row => {
           if (row.length > idIdx) {
-            const id = String(row[idIdx] || "").trim().toUpperCase();
+            const id = normalizeUniqueId(row[idIdx]);
             if (id && !uniqueMap.has(id)) {
               uniqueMap.set(id, row);
             }
@@ -327,25 +335,16 @@ export default function App() {
   const handleOverSLADetailClick = (criteria: string, value?: string) => {
     if (!data) return;
 
-    const cleanUlp = (name: any) => {
-      if (!name) return "";
-      return String(name).toUpperCase()
-        .replace(/^POSKO ULP\s+/i, "")
-        .replace(/^ULP\s+/i, "")
-        .replace(/^POSKO\s+/i, "")
-        .replace(/\s+/g, "")
-        .trim();
-    };
-
-    const cleanName = (str: any) => {
-      return String(str || "").trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
-    };
-
+    const cleanUlp = normalizeReguKey;
     const headers = data.woHeaders;
     const rawRows = data.rawWoRows;
     const indices = data.woIndices;
 
-    let filteredRows = rawRows;
+    // Align with OverSLA card stats: only include SELESAI rows when APKT status column exists
+    const apktStatusIdx = indices.apktStatus !== undefined ? indices.apktStatus : -1;
+    let filteredRows = apktStatusIdx !== -1
+      ? rawRows.filter(row => String(row[apktStatusIdx] || "").trim().toUpperCase() === "SELESAI")
+      : rawRows;
     let title = "DETAIL DATA OVER SLA";
 
     // Filter by selectedUlp if active and not ALL
@@ -356,20 +355,22 @@ export default function App() {
         if (indices.ulp !== -1 && row[indices.ulp]) {
           rowUlp = cleanUlp(row[indices.ulp]);
         }
-        return rowUlp === targetUlp || cleanName(row[indices.name]).includes(targetUlp);
+        return rowUlp === targetUlp || (indices.name !== -1 && cleanName(row[indices.name]).includes(targetUlp));
       });
     }
 
     const getRptValue = (row: any[]) => {
-      if (indices.rpt !== -1 && row[indices.rpt]) {
-        return parseFloat(String(row[indices.rpt]).replace(",", "."));
+      if (indices.rpt !== -1 && row[indices.rpt] !== undefined) {
+        const parsed = parseNumericValue(row[indices.rpt]);
+        return parsed !== null ? parsed : -1;
       }
       return -1;
     };
 
     const getRctValue = (row: any[]) => {
-      if (indices.rct !== -1 && row[indices.rct]) {
-        return parseFloat(String(row[indices.rct]).replace(",", "."));
+      if (indices.rct !== -1 && row[indices.rct] !== undefined) {
+        const parsed = parseNumericValue(row[indices.rct]);
+        return parsed !== null ? parsed : -1;
       }
       return -1;
     };
@@ -386,16 +387,18 @@ export default function App() {
         filteredRows = filteredRows.filter(row => getRptValue(row) >= 45);
         title = "DETAIL WO RPT > 45 MENIT";
         break;
-      case 'HIGHEST_RPT':
+      case 'HIGHEST_RPT': {
         const maxRpt = filteredRows.reduce((max, row) => Math.max(max, getRptValue(row)), -1);
         filteredRows = filteredRows.filter(row => getRptValue(row) === maxRpt && maxRpt >= 0);
         title = "DETAIL DURASI RPT TERTINGGI";
         break;
-      case 'HIGHEST_RCT':
+      }
+      case 'HIGHEST_RCT': {
         const maxRct = filteredRows.reduce((max, row) => Math.max(max, getRctValue(row)), -1);
         filteredRows = filteredRows.filter(row => getRctValue(row) === maxRct && maxRct >= 0);
         title = "DETAIL DURASI RCT TERTINGGI";
         break;
+      }
       case 'AVG_RPT':
         filteredRows = filteredRows.filter(row => getRptValue(row) >= 0);
         title = "DETAIL DATA RATA-RATA RPT";
@@ -407,12 +410,15 @@ export default function App() {
       case 'ULP':
         if (value) {
           const targetUlp = cleanUlp(value);
-          filteredRows = rawRows.filter(row => {
+          filteredRows = (apktStatusIdx !== -1
+            ? rawRows.filter(row => String(row[apktStatusIdx] || "").trim().toUpperCase() === "SELESAI")
+            : rawRows
+          ).filter(row => {
             let rowUlp = "";
             if (indices.ulp !== -1 && row[indices.ulp]) {
               rowUlp = cleanUlp(row[indices.ulp]);
             }
-            return rowUlp === targetUlp || cleanName(row[indices.name]).includes(targetUlp);
+            return rowUlp === targetUlp || (indices.name !== -1 && cleanName(row[indices.name]).includes(targetUlp));
           });
           title = `DETAIL DATA WO - ULP: ${value}`;
         }
@@ -428,114 +434,229 @@ export default function App() {
     hasDataRef.current = data !== null;
   }, [data]);
 
+  const markDataStale = (message: string) => {
+    setError(message);
+    setData((prev) => {
+      if (!prev) return prev;
+      if (prev.summary.isStale) return prev;
+      return {
+        ...prev,
+        summary: {
+          ...prev.summary,
+          isStale: true,
+        },
+      };
+    });
+  };
+
+  const applyDashboardResult = (
+    result: DashboardData,
+    skipIfUnchanged: boolean,
+    isNetworkRefresh: boolean
+  ) => {
+    const fp = result.summary.dataFingerprint || "";
+    if (skipIfUnchanged && fp && fp === lastFingerprintRef.current) {
+      return;
+    }
+
+    const hasRows =
+      result.rawWoRows.length > 0 ||
+      result.rawPoRows.length > 0 ||
+      result.officerPerformance.length > 0;
+    const totalCount = (result.summary.totalBaca || 0) + (result.summary.totalPo || 0);
+    const hasStaleWarning = Boolean(
+      result.summary.staleSheets && result.summary.staleSheets.length > 0
+    );
+
+    // Pertahankan data lama jika refresh jaringan gagal/mengembalikan 0 atau kosong
+    if (isNetworkRefresh && hasDataRef.current && (!hasRows || (hasStaleWarning && totalCount === 0))) {
+      markDataStale(
+        result.summary.syncWarning ||
+          "Pembaruan gagal mengembalikan data baru. Menampilkan data tersimpan terakhir."
+      );
+      return;
+    }
+
+    if (!hasRows) {
+      setError(result.summary.syncWarning || "Tidak ada data yang ditemukan untuk rentang tanggal ini.");
+    } else {
+      setError(result.summary.syncWarning || null);
+    }
+    if (fp) lastFingerprintRef.current = fp;
+    setData(result);
+  };
+
   const handleForceRefresh = async () => {
+    if (isNetworkFetchingRef.current) return;
+    isNetworkFetchingRef.current = true;
     setIsRefreshing(true);
     const reqId = ++latestRequestIdRef.current;
+    const { startDate: s, endDate: e, selectedUlp: u } = filtersRef.current;
     try {
       // Trigger Apps Script sync without blocking if the endpoint is slow
       GoogleSheetsService.triggerAppsScriptSync().catch(() => false);
-      const result = await GoogleSheetsService.fetchData(startDate, endDate, selectedUlp, true);
+      const result = await GoogleSheetsService.fetchData(s, e, u, true);
       if (reqId !== latestRequestIdRef.current) return;
-      const hasRows = result.rawWoRows.length > 0 || result.rawPoRows.length > 0 || result.officerPerformance.length > 0;
-      if (!hasRows) {
-        setError(result.summary.syncWarning || "Tidak ada data yang ditemukan untuk rentang tanggal ini.");
-      } else {
-        setError(result.summary.syncWarning || null);
-      }
-      setData(result);
+      applyDashboardResult(result, false, hasDataRef.current);
     } catch (err: any) {
       if (reqId !== latestRequestIdRef.current) return;
       console.error("Failed to force refresh data:", err);
-      setError(err?.message || "Gagal melakukan sinkronisasi dengan Google Sheets.");
+      const msg = err?.message || "Gagal melakukan sinkronisasi dengan Google Sheets.";
+      if (hasDataRef.current) {
+        markDataStale(`${msg} Menampilkan data tersimpan terakhir.`);
+      } else {
+        setError(msg);
+      }
     } finally {
+      isNetworkFetchingRef.current = false;
       if (reqId === latestRequestIdRef.current) {
         setIsRefreshing(false);
       }
     }
   };
 
+  // Effect 1: Stale-while-revalidate IndexedDB hydrate + background auto-refresh (independent of filters)
   useEffect(() => {
-    const loadData = async (showLoading = false) => {
-      const reqId = ++latestRequestIdRef.current;
-      const needsFullLoader = !hasDataRef.current || showLoading;
+    let cancelled = false;
 
-      if (needsFullLoader) setIsRefreshing(true);
+    const loadNetwork = async (showLoading: boolean, isAutoRefresh: boolean) => {
+      if (isNetworkFetchingRef.current) return;
+      isNetworkFetchingRef.current = true;
+      const reqId = ++latestRequestIdRef.current;
+      const { startDate: s, endDate: e, selectedUlp: u } = filtersRef.current;
+
+      if (showLoading && !hasDataRef.current) setIsRefreshing(true);
 
       try {
-        const result = await GoogleSheetsService.fetchData(startDate, endDate, selectedUlp);
-        if (reqId !== latestRequestIdRef.current) return;
-        const hasRows = result.rawWoRows.length > 0 || result.rawPoRows.length > 0 || result.officerPerformance.length > 0;
-        if (!hasRows) {
-          setError(result.summary.syncWarning || "Tidak ada data yang ditemukan untuk rentang tanggal ini.");
-        } else {
-          setError(result.summary.syncWarning || null);
-        }
-        setData(result);
+        const result = await GoogleSheetsService.fetchData(s, e, u, false);
+        if (cancelled || reqId !== latestRequestIdRef.current) return;
+        applyDashboardResult(result, isAutoRefresh, isAutoRefresh || hasDataRef.current);
       } catch (err: any) {
-        if (reqId !== latestRequestIdRef.current) return;
+        if (cancelled || reqId !== latestRequestIdRef.current) return;
         console.error("Failed to fetch data:", err);
-        setError(err?.message || "Gagal menghubungkan ke Google Sheets.");
+        const msg = err?.message || "Gagal menghubungkan ke Google Sheets.";
+        if (hasDataRef.current) {
+          markDataStale(`${msg} Menampilkan data tersimpan terakhir.`);
+        } else {
+          setError(msg);
+        }
       } finally {
-        if (reqId === latestRequestIdRef.current) {
+        isNetworkFetchingRef.current = false;
+        if (!cancelled && reqId === latestRequestIdRef.current) {
           setIsRefreshing(false);
         }
       }
     };
 
-    loadData(!hasDataRef.current);
+    const bootstrap = async () => {
+      const { startDate: s, endDate: e, selectedUlp: u } = filtersRef.current;
+      // 1. Show cached IndexedDB data first if available (zero network delay)
+      const cached = await GoogleSheetsService.getCachedDashboardData(s, e, u);
+      if (cancelled) return;
+      if (cached) {
+        hasDataRef.current = true;
+        applyDashboardResult(cached, false, false);
+        setIsRefreshing(false);
+        // 2. Refresh silently in the background
+        void loadNetwork(false, true);
+      } else {
+        void loadNetwork(true, false);
+      }
+    };
+
+    void bootstrap();
 
     const interval = setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return;
-      loadData(false);
+      if (isNetworkFetchingRef.current) return;
+      void loadNetwork(false, true);
     }, 30000);
 
     const handleVisibilityChange = () => {
-      if (typeof document !== 'undefined' && !document.hidden) {
-        loadData(false);
+      if (typeof document !== 'undefined' && !document.hidden && !isNetworkFetchingRef.current) {
+        void loadNetwork(false, true);
       }
     };
     document.addEventListener('visibilitychange', handleVisibilityChange);
 
     return () => {
+      cancelled = true;
       clearInterval(interval);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, []);
+
+  // Effect 2: Filter changes (ULP & date) recalculate from cached parsed dataset in Web Worker — ZERO network fetch
+  useEffect(() => {
+    if (!mountedFilterInitRef.current) {
+      mountedFilterInitRef.current = true;
+      return;
+    }
+    if (!hasDataRef.current) return;
+
+    let cancelled = false;
+    const reqId = ++latestRequestIdRef.current;
+
+    const recalcFromCache = async () => {
+      try {
+        const result = await GoogleSheetsService.reaggregateFromCache(startDate, endDate, selectedUlp);
+        if (cancelled || !result || reqId !== latestRequestIdRef.current) return;
+        applyDashboardResult(result, true, false);
+      } catch (err: any) {
+        if (cancelled || reqId !== latestRequestIdRef.current) return;
+        console.error("Failed to reaggregate cached data:", err);
+      }
+    };
+
+    void recalcFromCache();
+
+    return () => {
+      cancelled = true;
     };
   }, [startDate, endDate, selectedUlp]);
 
   if (error && !data) {
     return (
-      <div className="h-screen w-screen flex flex-col items-center justify-center bg-[#0a1128] text-white p-6 gap-6">
-        <div className="bg-red-500/10 border border-red-500/50 p-8 rounded-lg max-w-2xl w-full text-center">
-          <h2 className="text-2xl font-black text-red-500 tracking-widest uppercase mb-4">KESALAHAN SINKRONISASI</h2>
-          <p className="text-white/80 font-bold mb-6">{error}</p>
-          <div className="text-left bg-black/40 p-4 rounded text-xs font-mono text-brand-accent/80 space-y-2">
-            <p className="font-bold text-white mb-1 underline">LANGKAH PERBAIKAN:</p>
-            <p>1. Buka Google Sheet Anda.</p>
-            <p>2. Klik menu <span className="text-white">File &gt; Share &gt; Publish to web</span>.</p>
-            <p>3. Pilih <span className="text-white">"Entire Document"</span> dan <span className="text-white">"Comma-separated values (.csv)"</span>.</p>
-            <p>4. Klik <span className="text-white">Publish</span>.</p>
-            <p>5. Refresh halaman ini.</p>
+      <div className="min-h-screen w-screen flex flex-col items-center justify-center bg-slate-50 text-slate-900 p-6">
+        <div className="bg-white border border-red-200 shadow-lg p-8 rounded-2xl max-w-xl w-full text-center">
+          <div className="w-12 h-12 rounded-full bg-red-50 text-red-600 flex items-center justify-center mx-auto mb-4">
+            <AlertTriangle className="w-6 h-6" />
           </div>
-          <button 
-            onClick={() => window.location.reload()}
-            className="mt-8 bg-brand-accent text-[#0a1128] px-8 py-3 font-black tracking-widest uppercase hover:bg-white transition-colors"
-          >
-            COBA LAGI SEKARANG
-          </button>
+          <h2 className="text-xl font-black text-red-600 tracking-wider uppercase mb-2">
+            Gagal Memuat Data
+          </h2>
+          <p className="text-sm text-slate-600 font-medium mb-6 leading-relaxed">{error}</p>
+          <div className="text-left bg-slate-50 border border-slate-200 p-4 rounded-xl text-xs text-slate-600 space-y-1.5">
+            <p className="font-black text-slate-800 mb-1 uppercase tracking-wider text-[10px]">
+              Langkah Pemeriksaan:
+            </p>
+            <p>1. Pastikan koneksi internet stabil dan tidak memblokir Google Sheets.</p>
+            <p>2. Pastikan tab <span className="font-bold text-slate-800">WO, PO, PETUGAS, ULP, POSKO</span> tersedia dengan header kolom wajib yang benar.</p>
+            <p>3. Pastikan Google Sheet telah dibagikan atau dipublikasikan (<span className="font-bold text-slate-800">File &gt; Share &gt; Publish to web</span>).</p>
+          </div>
+          <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+            <button
+              onClick={handleForceRefresh}
+              disabled={isRefreshing}
+              className="inline-flex items-center gap-2 bg-brand-primary hover:bg-brand-primary/90 disabled:opacity-60 text-white px-6 py-2.5 rounded-xl text-xs font-black tracking-wider uppercase transition-colors cursor-pointer"
+            >
+              <RefreshCw className={`w-4 h-4 ${isRefreshing ? 'animate-spin' : ''}`} />
+              {isRefreshing ? 'Mencoba Lagi...' : 'Coba Lagi'}
+            </button>
+            <button
+              onClick={() => window.location.reload()}
+              className="inline-flex items-center gap-2 bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 px-5 py-2.5 rounded-xl text-xs font-black tracking-wider uppercase transition-colors cursor-pointer"
+            >
+              Muat Ulang Halaman
+            </button>
+          </div>
         </div>
       </div>
     );
   }
 
   if (!data) {
-    return (
-      <div className="h-screen w-screen flex flex-col items-center justify-center bg-[#0a1128] text-white">
-        <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} className="flex flex-col items-center gap-4">
-          <Loader2 className="w-12 h-12 text-brand-primary animate-spin" />
-          <h2 className="text-xl font-black tracking-widest uppercase">MEMUAT DATA...</h2>
-        </motion.div>
-      </div>
-    );
+    return <DashboardSkeleton />;
   }
 
   return (
@@ -574,6 +695,10 @@ export default function App() {
         activeTab={activeTab}
         onForceRefresh={handleForceRefresh}
         isRefreshing={isRefreshing}
+        droppedRows={data.summary.droppedRows}
+        dataTimestamp={data.summary.dataTimestamp}
+        fromCache={data.summary.fromCache}
+        isStale={data.summary.isStale}
       />
       
       <main className="flex-1 p-6 flex flex-col gap-6 overflow-x-hidden">
@@ -645,22 +770,22 @@ export default function App() {
                 </div>
               </div>
             ) : activeTab === 'OVER_SLA' ? (
-              <OverSLAPage 
-                data={filteredData?.overSla || data.overSla} 
-                onDetailClick={handleOverSLADetailClick}
-              />
+              <Suspense fallback={<LazyTabFallback />}>
+                <OverSLAPage 
+                  data={filteredData?.overSla || data.overSla} 
+                  onDetailClick={handleOverSLADetailClick}
+                />
+              </Suspense>
             ) : activeTab === 'RATING' ? (
-              <RatingPage data={filteredData || data} />
+              <Suspense fallback={<LazyTabFallback />}>
+                <RatingPage data={filteredData || data} />
+              </Suspense>
             ) : (
-              <AnomaliPage 
-                data={filteredData || data} 
-                onDetailClick={(headers, rows, title) => {
-                  setModalHeaders(headers);
-                  setModalRows(rows);
-                  setModalTitle(title);
-                  setModalOpen(true);
-                }}
-              />
+              <Suspense fallback={<LazyTabFallback />}>
+                <AnomaliPage 
+                  data={filteredData || data} 
+                />
+              </Suspense>
             )}
           </motion.div>
         </AnimatePresence>

@@ -15,6 +15,9 @@ export const RatingPage: React.FC<RatingPageProps> = ({ data }) => {
   const [selectedRegu, setSelectedRegu] = useState('Semua Regu');
   const [selectedUnit, setSelectedUnit] = useState('Semua Unit');
   const rowsPerPage = 33;
+  const kpRowsPerPage = 25;
+  const modalRowsPerPage = 50;
+  const [modalPage, setModalPage] = useState(1);
   const [selectedKPRegu, setSelectedKPRegu] = useState('Semua Regu');
   const [selectedKPUnit, setSelectedKPUnit] = useState('Semua Unit');
 
@@ -39,6 +42,7 @@ export const RatingPage: React.FC<RatingPageProps> = ({ data }) => {
 
   const handleCardClick = (card: typeof sidebarCards[0]) => {
     if (!card.clickable || !card.detail) return;
+    setModalPage(1);
     setModalData({
       isOpen: true,
       title: card.label,
@@ -57,8 +61,9 @@ export const RatingPage: React.FC<RatingPageProps> = ({ data }) => {
     return matchRegu && matchUnit;
   });
 
-  const totalPages = Math.ceil(filteredOfficers.length / rowsPerPage);
-  const startIndex = (currentPage - 1) * rowsPerPage;
+  const totalPages = Math.max(1, Math.ceil(filteredOfficers.length / rowsPerPage));
+  const safeOfficerPage = Math.min(currentPage, totalPages);
+  const startIndex = (safeOfficerPage - 1) * rowsPerPage;
   const paginatedData = filteredOfficers.slice(startIndex, startIndex + rowsPerPage);
 
   const filteredKPs = rating.kpRatings.filter(kp => {
@@ -66,6 +71,16 @@ export const RatingPage: React.FC<RatingPageProps> = ({ data }) => {
     const matchRegu = selectedKPRegu === 'Semua Regu' || kp.regu === selectedKPRegu;
     return matchUnit && matchRegu;
   });
+
+  const totalKPPages = Math.max(1, Math.ceil(filteredKPs.length / kpRowsPerPage));
+  const safeKPPage = Math.min(currentKPPage, totalKPPages);
+  const kpStartIndex = (safeKPPage - 1) * kpRowsPerPage;
+  const paginatedKPs = filteredKPs.slice(kpStartIndex, kpStartIndex + kpRowsPerPage);
+
+  const totalModalPages = Math.max(1, Math.ceil(modalData.data.length / modalRowsPerPage));
+  const safeModalPage = Math.min(modalPage, totalModalPages);
+  const modalStartIndex = (safeModalPage - 1) * modalRowsPerPage;
+  const paginatedModalData = modalData.data.slice(modalStartIndex, modalStartIndex + modalRowsPerPage);
 
   return (
     <div className="flex flex-col gap-8 relative px-2 pb-12">
@@ -103,9 +118,9 @@ export const RatingPage: React.FC<RatingPageProps> = ({ data }) => {
                     </tr>
                   </thead>
                   <tbody className="text-xs font-black italic uppercase text-brand-primary">
-                    {modalData.data.length > 0 ? (
-                      modalData.data.map((row, i) => (
-                        <tr key={i} className="hover:bg-gray-50 border-b border-gray-100 transition-colors">
+                    {paginatedModalData.length > 0 ? (
+                      paginatedModalData.map((row, i) => (
+                        <tr key={modalStartIndex + i} className="hover:bg-gray-50 border-b border-gray-100 transition-colors">
                           {row.map((cell, j) => (
                             <td key={j} className="p-4 whitespace-nowrap">{cell}</td>
                           ))}
@@ -121,14 +136,43 @@ export const RatingPage: React.FC<RatingPageProps> = ({ data }) => {
               </div>
             </div>
             
-            <div className="p-4 border-t border-gray-100 bg-white text-right shrink-0">
-              <span className="text-[10px] font-black text-gray-400 uppercase mr-4">MENAMPILKAN {modalData.data.length} DATA</span>
-              <button 
-                onClick={() => setModalData(prev => ({ ...prev, isOpen: false }))}
-                className="bg-brand-primary text-white px-6 py-2 rounded-xl text-xs font-black uppercase italic tracking-widest hover:bg-brand-primary/90 transition-all active:scale-95 shadow-lg shadow-brand-primary/20"
-              >
-                TUTUP
-              </button>
+            <div className="p-4 border-t border-gray-100 bg-white flex flex-wrap items-center justify-between gap-3 shrink-0">
+              <span className="text-[10px] font-black text-gray-400 uppercase">
+                {modalData.data.length === 0
+                  ? 'MENAMPILKAN 0 DATA'
+                  : `MENAMPILKAN ${modalStartIndex + 1}–${Math.min(modalStartIndex + modalRowsPerPage, modalData.data.length)} DARI ${modalData.data.length} DATA`}
+              </span>
+              <div className="flex items-center gap-3">
+                {totalModalPages > 1 && (
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      onClick={() => setModalPage((p) => Math.max(1, p - 1))}
+                      disabled={safeModalPage === 1}
+                      className="p-1.5 rounded-lg border border-gray-200 bg-white text-brand-primary disabled:opacity-30 hover:border-brand-primary transition-colors cursor-pointer"
+                      aria-label="Halaman sebelumnya"
+                    >
+                      <ChevronLeft size={14} />
+                    </button>
+                    <span className="text-[10px] font-black text-brand-primary min-w-[44px] text-center">
+                      {safeModalPage}/{totalModalPages}
+                    </span>
+                    <button
+                      onClick={() => setModalPage((p) => Math.min(totalModalPages, p + 1))}
+                      disabled={safeModalPage === totalModalPages}
+                      className="p-1.5 rounded-lg border border-gray-200 bg-white text-brand-primary disabled:opacity-30 hover:border-brand-primary transition-colors cursor-pointer"
+                      aria-label="Halaman berikutnya"
+                    >
+                      <ChevronRight size={14} />
+                    </button>
+                  </div>
+                )}
+                <button 
+                  onClick={() => setModalData(prev => ({ ...prev, isOpen: false }))}
+                  className="bg-brand-primary text-white px-6 py-2 rounded-xl text-xs font-black uppercase italic tracking-widest hover:bg-brand-primary/90 transition-all active:scale-95 shadow-lg shadow-brand-primary/20 cursor-pointer"
+                >
+                  TUTUP
+                </button>
+              </div>
             </div>
           </motion.div>
         </div>
@@ -298,19 +342,19 @@ export const RatingPage: React.FC<RatingPageProps> = ({ data }) => {
 
             <div className="bg-slate-50 px-4 py-3 border-t border-gray-100 flex items-center justify-between shrink-0">
               <span className="text-[9px] font-black text-slate-400 uppercase italic tracking-widest">
-                {currentPage}/{totalPages}
+                {safeOfficerPage}/{totalPages}
               </span>
               <div className="flex gap-1">
                 <button 
                   onClick={() => setCurrentPage(prev => Math.max(1, prev - 1))}
-                  disabled={currentPage === 1}
+                  disabled={safeOfficerPage === 1}
                   className="p-1.5 rounded-lg border border-gray-200 bg-white text-brand-primary disabled:opacity-20 hover:border-brand-primary transition-all"
                 >
                   <ChevronLeft size={14} />
                 </button>
                 <button 
                   onClick={() => setCurrentPage(prev => Math.min(totalPages, prev + 1))}
-                  disabled={currentPage === totalPages}
+                  disabled={safeOfficerPage === totalPages}
                   className="p-1.5 rounded-lg border border-gray-200 bg-white text-brand-primary disabled:opacity-20 hover:border-brand-primary transition-all"
                 >
                   <ChevronRight size={14} />
@@ -337,7 +381,10 @@ export const RatingPage: React.FC<RatingPageProps> = ({ data }) => {
                   <span className="text-[8px] font-black uppercase text-white/60 shrink-0">UNIT:</span>
                   <select 
                     value={selectedKPUnit}
-                    onChange={(e) => setSelectedKPUnit(e.target.value)}
+                    onChange={(e) => {
+                      setSelectedKPUnit(e.target.value);
+                      setCurrentKPPage(1);
+                    }}
                     className="bg-transparent text-white text-[8px] font-black uppercase outline-none cursor-pointer min-w-0"
                   >
                     {uniqueKPUnits.map(u => (
@@ -349,7 +396,10 @@ export const RatingPage: React.FC<RatingPageProps> = ({ data }) => {
                   <span className="text-[8px] font-black uppercase text-white/60 shrink-0">REGU:</span>
                   <select 
                     value={selectedKPRegu}
-                    onChange={(e) => setSelectedKPRegu(e.target.value)}
+                    onChange={(e) => {
+                      setSelectedKPRegu(e.target.value);
+                      setCurrentKPPage(1);
+                    }}
                     className="bg-transparent text-white text-[8px] font-black uppercase outline-none cursor-pointer min-w-0"
                   >
                     {uniqueKPRegus.map(r => (
@@ -396,9 +446,9 @@ export const RatingPage: React.FC<RatingPageProps> = ({ data }) => {
                   </tr>
                 </thead>
                 <tbody className="bg-white">
-                  {filteredKPs.length > 0 ? (
-                    filteredKPs.map((kp, idx) => (
-                      <tr key={idx} className="border-b border-gray-50 text-[10px] font-bold italic text-brand-primary hover:bg-slate-50 transition-colors group">
+                  {paginatedKPs.length > 0 ? (
+                    paginatedKPs.map((kp, idx) => (
+                      <tr key={kpStartIndex + idx} className="border-b border-gray-50 text-[10px] font-bold italic text-brand-primary hover:bg-slate-50 transition-colors group">
                         <td className="px-4 py-[1.8px] text-left border-r border-gray-50 uppercase tracking-tight font-black group-hover:text-blue-600 truncate max-w-[140px]">{kp.namaKp}</td>
                         <td className="px-4 py-[1.8px] text-left border-r border-gray-50 uppercase tracking-tight text-slate-400 font-bold truncate max-w-[100px]">{kp.ulp}</td>
                         <td className="px-2 py-[1.8px] border-r border-gray-50 text-slate-600 font-black">{kp.totalWoPlnMobile}</td>
@@ -421,10 +471,30 @@ export const RatingPage: React.FC<RatingPageProps> = ({ data }) => {
                 </tbody>
               </table>
             </div>
-            <div className="bg-slate-50 px-5 py-3 border-t border-gray-100 flex items-center justify-center shrink-0">
+            <div className="bg-slate-50 px-5 py-3 border-t border-gray-100 flex items-center justify-between shrink-0">
               <span className="text-[9px] font-black text-slate-400 uppercase italic tracking-widest">
-                TOTAL {filteredKPs.length} KANTOR PELAYANAN
+                TOTAL {filteredKPs.length} KP ({safeKPPage}/{totalKPPages})
               </span>
+              {totalKPPages > 1 && (
+                <div className="flex gap-1">
+                  <button
+                    onClick={() => setCurrentKPPage((prev) => Math.max(1, prev - 1))}
+                    disabled={safeKPPage === 1}
+                    className="p-1.5 rounded-lg border border-gray-200 bg-white text-brand-primary disabled:opacity-20 hover:border-brand-primary transition-all cursor-pointer"
+                    aria-label="Halaman sebelumnya"
+                  >
+                    <ChevronLeft size={14} />
+                  </button>
+                  <button
+                    onClick={() => setCurrentKPPage((prev) => Math.min(totalKPPages, prev + 1))}
+                    disabled={safeKPPage === totalKPPages}
+                    className="p-1.5 rounded-lg border border-gray-200 bg-white text-brand-primary disabled:opacity-20 hover:border-brand-primary transition-all cursor-pointer"
+                    aria-label="Halaman berikutnya"
+                  >
+                    <ChevronRight size={14} />
+                  </button>
+                </div>
+              )}
             </div>
           </div>
 

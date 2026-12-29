@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { OverSLAData } from '../types';
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, PieChart, Pie, Cell, Legend } from 'recharts';
 import { motion } from 'motion/react';
@@ -9,8 +9,22 @@ interface OverSLAPageProps {
   onDetailClick?: (criteria: string, value?: string) => void;
 }
 
+const SLA_PAGE_SIZE = 15;
+
 export const OverSLAPage: React.FC<OverSLAPageProps> = ({ data, onDetailClick }) => {
   const COLORS = ['#26C6DA', '#FFD700', '#9C27B0', '#4CAF50', '#F44336', '#FF9800'];
+  const [currentPage, setCurrentPage] = useState(1);
+
+  const totalRows = data.woOverSlaRptList.length;
+  const totalPages = Math.max(1, Math.ceil(totalRows / SLA_PAGE_SIZE));
+
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [totalRows]);
+
+  const safePage = Math.min(currentPage, totalPages);
+  const startIdx = (safePage - 1) * SLA_PAGE_SIZE;
+  const paginatedRows = data.woOverSlaRptList.slice(startIdx, startIdx + SLA_PAGE_SIZE);
 
   const handleBarClick = (barData: any) => {
     if (onDetailClick && barData && barData.name) {
@@ -64,12 +78,12 @@ export const OverSLAPage: React.FC<OverSLAPageProps> = ({ data, onDetailClick })
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-gray-50">
-                  {data.woOverSlaRptList.map((row, idx) => (
+                  {paginatedRows.map((row, idx) => (
                     <motion.tr 
-                      key={idx}
+                      key={startIdx + idx}
                       initial={{ opacity: 0 }}
                       animate={{ opacity: 1 }}
-                      transition={{ delay: idx * 0.03 }}
+                      transition={{ delay: Math.min(idx * 0.02, 0.2) }}
                       className="hover:bg-gray-50 transition-colors"
                     >
                       <td className="px-4 py-3 text-[12px] font-black text-brand-primary">{row[0]}</td>
@@ -79,15 +93,43 @@ export const OverSLAPage: React.FC<OverSLAPageProps> = ({ data, onDetailClick })
                       <td className="px-4 py-3 text-[12px] font-black text-right text-brand-primary">{row[4]}</td>
                     </motion.tr>
                   ))}
+                  {totalRows === 0 && (
+                    <tr>
+                      <td colSpan={5} className="px-4 py-10 text-center text-[11px] font-bold text-gray-400 uppercase tracking-widest">
+                        Tidak ada WO Over SLA RPT
+                      </td>
+                    </tr>
+                  )}
                 </tbody>
               </table>
             </div>
-            <div className="px-6 py-3 bg-gray-50/50 border-t border-gray-100 flex justify-end items-center text-[10px] text-gray-400 font-bold gap-4">
-               <span className="uppercase tracking-widest">MENAMPILKAN {data.woOverSlaRptList.length} DATA</span>
-               <div className="flex gap-2">
-                 <button className="hover:text-brand-primary transition-colors"><ChevronLeft size={14}/></button>
-                 <button className="hover:text-brand-primary transition-colors"><ChevronRight size={14}/></button>
-               </div>
+            <div className="px-6 py-3 bg-gray-50/50 border-t border-gray-100 flex justify-between items-center text-[10px] text-gray-500 font-bold gap-4">
+              <span className="uppercase tracking-widest">
+                {totalRows === 0
+                  ? 'MENAMPILKAN 0 DATA'
+                  : `MENAMPILKAN ${startIdx + 1}–${Math.min(startIdx + SLA_PAGE_SIZE, totalRows)} DARI ${totalRows} DATA`}
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                  disabled={safePage === 1}
+                  className="p-1 rounded border border-gray-200 bg-white text-brand-primary disabled:opacity-30 hover:border-brand-primary transition-colors cursor-pointer disabled:cursor-default"
+                  aria-label="Halaman sebelumnya"
+                >
+                  <ChevronLeft size={14} />
+                </button>
+                <span className="text-[10px] font-black text-brand-primary min-w-[36px] text-center">
+                  {safePage}/{totalPages}
+                </span>
+                <button
+                  onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                  disabled={safePage === totalPages}
+                  className="p-1 rounded border border-gray-200 bg-white text-brand-primary disabled:opacity-30 hover:border-brand-primary transition-colors cursor-pointer disabled:cursor-default"
+                  aria-label="Halaman berikutnya"
+                >
+                  <ChevronRight size={14} />
+                </button>
+              </div>
             </div>
           </div>
         </div>

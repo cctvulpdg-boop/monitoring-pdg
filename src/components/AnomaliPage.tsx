@@ -1,5 +1,6 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { AnomaliData } from '../types';
+import { isCctv, parseNumericValue } from '../lib/dataRules.ts';
 import { 
   Building2, 
   MapPin, 
@@ -19,7 +20,7 @@ import {
   Eye
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-import * as XLSX from 'xlsx';
+import { exportAoaToXlsx } from '../lib/xlsxExport.ts';
 import {
   ResponsiveContainer,
   Tooltip as RechartsTooltip,
@@ -183,32 +184,25 @@ export const AnomaliPage: React.FC<AnomaliPageProps> = ({ data }) => {
     if (data?.rawWoRows && data?.woIndices) {
       const { woIndices, rawWoRows } = data;
       rawWoRows.forEach(row => {
-        const apktNo = woIndices.apktNo !== undefined && woIndices.apktNo !== -1 && row[woIndices.apktNo] 
-          ? String(row[woIndices.apktNo]) 
-          : (row[13] || row[0] || "-");
-        
+        const apktNo = woIndices.apktNo !== undefined && woIndices.apktNo !== -1 && row[woIndices.apktNo]
+          ? String(row[woIndices.apktNo])
+          : "-";
+
         const officer = woIndices.name !== -1 && row[woIndices.name] ? String(row[woIndices.name]).trim() : "Tidak Terisi";
         const ulp = woIndices.ulp !== -1 && row[woIndices.ulp] ? String(row[woIndices.ulp]).trim() : "Tidak Terisi";
-        const cctvVal = woIndices.cctv !== -1 && row[woIndices.cctv] ? String(row[woIndices.cctv]).toUpperCase() : "";
-        const isCctv = cctvVal.includes("CCTV");
+        const hasCctv = isCctv(woIndices.cctv !== -1 ? row[woIndices.cctv] : "");
 
-        let rpt = -1;
-        if (woIndices.rpt !== -1 && row[woIndices.rpt]) {
-          const parsed = parseFloat(String(row[woIndices.rpt]).replace(",", "."));
-          if (!isNaN(parsed)) rpt = parsed;
-        }
+        const parsedRpt = woIndices.rpt !== -1 ? parseNumericValue(row[woIndices.rpt]) : null;
+        const rpt = parsedRpt !== null ? parsedRpt : -1;
 
-        let rct = -1;
-        if (woIndices.rct !== -1 && row[woIndices.rct]) {
-          const parsed = parseFloat(String(row[woIndices.rct]).replace(",", "."));
-          if (!isNaN(parsed)) rct = parsed;
-        }
+        const parsedRct = woIndices.rct !== -1 ? parseNumericValue(row[woIndices.rct]) : null;
+        const rct = parsedRct !== null ? parsedRct : -1;
 
-        const tglLapor = woIndices.tglLapor !== -1 && row[woIndices.tglLapor] 
-          ? String(row[woIndices.tglLapor]) 
-          : (row[2] || "-");
+        const tglLapor = woIndices.tglLapor !== -1 && row[woIndices.tglLapor]
+          ? String(row[woIndices.tglLapor])
+          : "-";
 
-        if (!isCctv) {
+        if (!hasCctv) {
           list.push([apktNo, tglLapor, officer, ulp, "CCTV", "WO Tanpa CCTV", rpt >= 0 ? rpt : "-", rct >= 0 ? rct : "-"]);
         }
         if (rpt >= 30 || rct >= 180) {
@@ -221,18 +215,19 @@ export const AnomaliPage: React.FC<AnomaliPageProps> = ({ data }) => {
     if (data?.rawPoRows && data?.poIndices) {
       const { poIndices, rawPoRows } = data;
       rawPoRows.forEach(row => {
-        const taskId = poIndices.id !== undefined && poIndices.id !== -1 && row[poIndices.id] 
-          ? String(row[poIndices.id]) 
-          : (row[4] || row[0] || "-");
+        const taskId = poIndices.id !== undefined && poIndices.id !== -1 && row[poIndices.id]
+          ? String(row[poIndices.id])
+          : "-";
 
         const officer = poIndices.name !== -1 && row[poIndices.name] ? String(row[poIndices.name]).trim() : "Tidak Terisi";
         const ulp = poIndices.ulp !== -1 && row[poIndices.ulp] ? String(row[poIndices.ulp]).trim() : "Tidak Terisi";
-        const cctvVal = poIndices.cctv !== -1 && row[poIndices.cctv] ? String(row[poIndices.cctv]).toUpperCase() : "";
-        const isCctv = cctvVal.includes("CCTV");
+        const hasCctv = isCctv(poIndices.cctv !== -1 ? row[poIndices.cctv] : "");
 
-        const tgl = row[1] || row[2] || "-";
+        const tgl = poIndices.tgl !== undefined && poIndices.tgl !== -1 && row[poIndices.tgl]
+          ? String(row[poIndices.tgl])
+          : "-";
 
-        if (!isCctv) {
+        if (!hasCctv) {
           list.push([taskId, tgl, officer, ulp, "CCTV", "PO Tanpa CCTV", "-", "-"]);
         }
       });
@@ -763,7 +758,7 @@ export const AnomaliPage: React.FC<AnomaliPageProps> = ({ data }) => {
     setCurrentPage(1);
   };
 
-  const handleExportPivotExcel = () => {
+  const handleExportPivotExcel = async () => {
     const headers = [
       "PETUGAS", "ULP", "TOTAL ANOMALI",
       "CCTV", "Rambu Kerja", "PS4", "APD Tunjuk Sebut", 
@@ -780,10 +775,12 @@ export const AnomaliPage: React.FC<AnomaliPageProps> = ({ data }) => {
       ...r.counts
     ]);
     
-    const ws = XLSX.utils.aoa_to_sheet([headers, ...rows]);
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, "Rekap Per Petugas");
-    XLSX.writeFile(wb, `REKAP_ANOMALI_PETUGAS_${new Date().getTime()}.xlsx`);
+    await exportAoaToXlsx({
+      headers,
+      rows,
+      sheetName: "Rekap Per Petugas",
+      fileName: `REKAP_ANOMALI_PETUGAS_${new Date().getTime()}.xlsx`,
+    });
   };
 
   const openModalForUlpCell = (ulp: string, categoryIdx: number | null, categoryLabel?: string) => {
@@ -850,7 +847,7 @@ export const AnomaliPage: React.FC<AnomaliPageProps> = ({ data }) => {
     setCurrentPage(1);
   };
 
-  const handleExportUlpPivotExcel = () => {
+  const handleExportUlpPivotExcel = async () => {
     const headers = [
       "ULP", "TOTAL ANOMALI",
       "CCTV", "Rambu Kerja", "PS4", "APD Tunjuk Sebut", 
@@ -866,18 +863,22 @@ export const AnomaliPage: React.FC<AnomaliPageProps> = ({ data }) => {
       ...r.counts
     ]);
     
-    const ws = XLSX.utils.aoa_to_sheet([headers, ...rows]);
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, "Rekap Per ULP");
-    XLSX.writeFile(wb, `REKAP_ANOMALI_ULP_${new Date().getTime()}.xlsx`);
+    await exportAoaToXlsx({
+      headers,
+      rows,
+      sheetName: "Rekap Per ULP",
+      fileName: `REKAP_ANOMALI_ULP_${new Date().getTime()}.xlsx`,
+    });
   };
 
-  const handleExportExcelModal = (name: string, rows: any[][]) => {
+  const handleExportExcelModal = async (name: string, rows: any[][]) => {
     const headers = ["No Laporan", "Tgl Lapor", "Nama Petugas", "ULP", "Jenis Anomali", "Deskripsi", "RPT", "RCT"];
-    const ws = XLSX.utils.aoa_to_sheet([headers, ...rows]);
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, "Anomali Detail");
-    XLSX.writeFile(wb, `${name}_${new Date().getTime()}.xlsx`);
+    await exportAoaToXlsx({
+      headers,
+      rows,
+      sheetName: "Anomali Detail",
+      fileName: `${name}_${new Date().getTime()}.xlsx`,
+    });
   };
 
   const filteredModalRows = useMemo(() => {

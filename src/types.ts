@@ -12,6 +12,13 @@ export interface CCTVUsage {
   persenPenggunaanCctv: string;
 }
 
+export interface DroppedRowsSummary {
+  woTotal: number;
+  poTotal: number;
+  woReasons: Record<string, number>;
+  poReasons: Record<string, number>;
+}
+
 export interface DashboardData {
   officerPerformance: OfficerPerformance[];
   ulpPerformance: ULPPerformance[];
@@ -32,6 +39,11 @@ export interface DashboardData {
     poLastDate: string;
     syncWarning?: string;
     staleSheets?: string[];
+    droppedRows?: DroppedRowsSummary;
+    dataTimestamp?: number;
+    fromCache?: boolean;
+    isStale?: boolean;
+    dataFingerprint?: string;
   };
   allUlps: string[];
   allPoskos: string[];
@@ -46,8 +58,8 @@ export interface DashboardData {
   allPoRows: any[][];
   woHeaders: string[];
   poHeaders: string[];
-  woIndices: { name: number; ulp: number; cctv: number; tglLapor: number; tglPengerjaan: number; tglSelesai: number; source: number; reporter: number; shift: number; rpt: number; rct: number; apktNo?: number; regu?: number };
-  poIndices: { name: number; ulp: number; cctv: number; id?: number; regu?: number };
+  woIndices: { name: number; ulp: number; cctv: number; tglLapor: number; tglPengerjaan: number; tglSelesai: number; source: number; reporter: number; shift: number; rpt: number; rct: number; apktNo?: number; regu?: number; apktStatus?: number };
+  poIndices: { name: number; ulp: number; cctv: number; id?: number; regu?: number; tgl?: number };
 }
 
 export interface OverSLAData {

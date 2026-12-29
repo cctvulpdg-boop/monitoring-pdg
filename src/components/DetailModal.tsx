@@ -1,7 +1,8 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { X, FileText, Download, Search, ChevronLeft, ChevronRight } from 'lucide-react';
-import * as XLSX from 'xlsx';
+import { formatDateCell } from '../lib/dataRules.ts';
+import { exportAoaToXlsx } from '../lib/xlsxExport.ts';
 
 interface DetailModalProps {
   isOpen: boolean;
@@ -78,97 +79,7 @@ export function DetailModal({ isOpen, onClose, title, headers, rows }: DetailMod
     if (!str) return '';
 
     if (isDateColumn(header)) {
-      // 1. Handle serial dates (numeric)
-      const normalizedStr = str.replace(',', '.');
-      if (/^\d{5}(\.\d+)?$/.test(normalizedStr) || (/^0\.\d+$/.test(normalizedStr)) || (/^\d+\.\d+$/.test(normalizedStr) && parseFloat(normalizedStr) > 30000)) {
-        const serial = parseFloat(normalizedStr);
-        const totalSeconds = Math.round((serial - 25569) * 86400);
-        const dUtc = new Date(totalSeconds * 1000);
-        const date = new Date(
-          dUtc.getUTCFullYear(),
-          dUtc.getUTCMonth(),
-          dUtc.getUTCDate(),
-          dUtc.getUTCHours(),
-          dUtc.getUTCMinutes(),
-          dUtc.getUTCSeconds()
-        );
-        
-        const showDate = serial >= 1;
-        
-        return date.toLocaleString('id-ID', {
-          day: showDate ? '2-digit' : undefined,
-          month: showDate ? '2-digit' : undefined,
-          year: showDate ? 'numeric' : undefined,
-          hour: '2-digit',
-          minute: '2-digit',
-          second: '2-digit',
-          hour12: false
-        }).replace(/\./g, ':');
-      }
-
-      const parseManual = (s: string) => {
-        const months: Record<string, number> = {
-          'januari': 0, 'februari': 1, 'maret': 2, 'april': 3, 'mei': 4, 'juni': 5,
-          'juli': 6, 'agustus': 7, 'september': 8, 'oktober': 9, 'november': 10, 'desember': 11,
-          'jan': 0, 'feb': 1, 'mar': 2, 'apr': 3, 'jun': 5, 'jul': 6, 'agu': 7, 'sep': 8, 'okt': 9, 'nov': 10, 'des': 11
-        };
-        
-        let dateStr = s;
-        let timeStr = '';
-        const spaceIdx = s.indexOf(' ');
-        const tIdx = s.indexOf('T');
-        const splitIdx = spaceIdx !== -1 ? spaceIdx : (tIdx !== -1 ? tIdx : -1);
-        
-        if (splitIdx !== -1) {
-          dateStr = s.substring(0, splitIdx).trim();
-          timeStr = s.substring(splitIdx + 1).trim();
-        }
-
-        const dateParts = dateStr.toLowerCase().split(/[-/.\s,]+/);
-        if (dateParts.length >= 3) {
-          let day = parseInt(dateParts[0]);
-          let monthStr = dateParts[1];
-          let month = months[monthStr];
-          let year = parseInt(dateParts[2]);
-          
-          if (isNaN(month)) {
-            month = parseInt(monthStr) - 1;
-          }
-
-          if (isNaN(month) || month < 0 || month > 11) {
-            day = parseInt(dateParts[2]);
-            monthStr = dateParts[1];
-            month = months[monthStr];
-            if (isNaN(month)) month = parseInt(monthStr) - 1;
-            year = parseInt(dateParts[0]);
-          }
-
-          if (!isNaN(day) && !isNaN(month) && !isNaN(year) && year > 1900) {
-            const date = new Date(year, month, day);
-            if (timeStr) {
-               const timeMatch = timeStr.match(/(\d{1,2})[:.](\d{1,2})([:.](\d{1,2}))?/);
-               if (timeMatch) {
-                 date.setHours(parseInt(timeMatch[1]), parseInt(timeMatch[2]), parseInt(timeMatch[4] || '0'));
-               }
-            }
-            return date;
-          }
-        }
-        return null;
-      };
-
-      const d = parseManual(str) || new Date(str);
-      if (d instanceof Date && !isNaN(d.getTime())) {
-        return d.toLocaleString('id-ID', {
-          day: '2-digit',
-          month: '2-digit',
-          year: 'numeric',
-          hour: '2-digit',
-          minute: '2-digit',
-          second: '2-digit',
-          hour12: false
-        }).replace(/\./g, ':');
-      }
+      return formatDateCell(value);
     }
 
     return str;
@@ -196,18 +107,18 @@ export function DetailModal({ isOpen, onClose, title, headers, rows }: DetailMod
     return filteredRows.slice(start, start + pageSize);
   }, [filteredRows, currentPageClamped, pageSize]);
 
-  const handleExportExcel = () => {
+  const handleExportExcel = async () => {
     // Generate formatted rows based on display values in UI from filteredRows
-    const formattedRows = filteredRows.map(row => 
+    const formattedRows = filteredRows.map(row =>
       row.map((cell, j) => formatCellValue(cell, headers[j]))
     );
 
-    const ws = XLSX.utils.aoa_to_sheet([headers, ...formattedRows]);
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, "Data Detail");
-
-    // Save file as .xlsx
-    XLSX.writeFile(wb, `${title.replace(/\s+/g, '_')}_${new Date().getTime()}.xlsx`);
+    await exportAoaToXlsx({
+      headers,
+      rows: formattedRows,
+      sheetName: "Data Detail",
+      fileName: `${title.replace(/\s+/g, '_')}_${new Date().getTime()}.xlsx`,
+    });
   };
 
   return (

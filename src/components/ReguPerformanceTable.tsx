@@ -1,13 +1,26 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { ReguPerformance } from '../types';
-import { Shield, TrendingUp } from 'lucide-react';
+import { Shield, TrendingUp, ChevronLeft, ChevronRight } from 'lucide-react';
 
 interface ReguPerformanceTableProps {
   data: ReguPerformance[];
   onDetailClick: (type: 'WO' | 'PO', reguName: string, isCctv: boolean) => void;
 }
 
+const REGU_PAGE_SIZE = 20;
+
 export const ReguPerformanceTable: React.FC<ReguPerformanceTableProps> = ({ data, onDetailClick }) => {
+  const [currentPage, setCurrentPage] = useState(1);
+  const totalPages = Math.max(1, Math.ceil(data.length / REGU_PAGE_SIZE));
+
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [data.length]);
+
+  const safePage = Math.min(currentPage, totalPages);
+  const startIdx = (safePage - 1) * REGU_PAGE_SIZE;
+  const visibleData = data.slice(startIdx, startIdx + REGU_PAGE_SIZE);
+
   return (
     <div className="dashboard-card flex flex-col">
       <div className="bg-indigo-500 p-4 flex items-center justify-between shrink-0">
@@ -38,8 +51,8 @@ export const ReguPerformanceTable: React.FC<ReguPerformanceTableProps> = ({ data
             </tr>
           </thead>
           <tbody>
-            {data.length > 0 ? (
-              data.map((item, i) => {
+            {visibleData.length > 0 ? (
+              visibleData.map((item, i) => {
                 const woVal = parseFloat(item.persenWo) || 0;
                 const poVal = parseFloat(item.persenPo) || 0;
                 const hasWo = item.jumlahWoTotal > 0;
@@ -97,6 +110,34 @@ export const ReguPerformanceTable: React.FC<ReguPerformanceTableProps> = ({ data
           </tbody>
         </table>
       </div>
+      {data.length > REGU_PAGE_SIZE && (
+        <div className="bg-gray-50 px-4 py-2.5 flex items-center justify-between border-t border-gray-100">
+          <span className="text-[10px] font-bold text-gray-500 uppercase tracking-wider">
+            Menampilkan {startIdx + 1}–{Math.min(startIdx + REGU_PAGE_SIZE, data.length)} dari {data.length} regu
+          </span>
+          <div className="flex items-center gap-1.5">
+            <button
+              onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+              disabled={safePage === 1}
+              className="p-1 rounded border border-gray-200 bg-white text-brand-primary disabled:opacity-30 hover:bg-gray-100 transition-colors cursor-pointer disabled:cursor-default"
+              aria-label="Halaman sebelumnya"
+            >
+              <ChevronLeft size={14} />
+            </button>
+            <span className="text-[10px] font-black text-brand-primary min-w-[42px] text-center">
+              {safePage}/{totalPages}
+            </span>
+            <button
+              onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+              disabled={safePage === totalPages}
+              className="p-1 rounded border border-gray-200 bg-white text-brand-primary disabled:opacity-30 hover:bg-gray-100 transition-colors cursor-pointer disabled:cursor-default"
+              aria-label="Halaman berikutnya"
+            >
+              <ChevronRight size={14} />
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

@@ -1,18 +1,50 @@
 import Papa from 'papaparse';
+import {
+  aggregateFromParsed,
+  AggregationParams,
+  ParsedDataset,
+  parseSheetsSnapshot,
+  RawSheetsSnapshot,
+} from '../lib/aggregateDataset.ts';
+import { stripBom } from '../lib/dataRules.ts';
 
-interface CsvWorkerRequest {
-  id: number;
-  csvText: string;
-}
+type CsvWorkerRequest =
+  | { id: number; type?: 'parseCsv'; csvText: string }
+  | { id: number; type: 'setSheets'; signature: string; rawSheets: RawSheetsSnapshot }
+  | { id: number; type: 'aggregate'; signature: string; rawSheets?: RawSheetsSnapshot; params: AggregationParams };
 
-function stripBom(text: string): string {
-  return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
-}
+let cachedParsed: ParsedDataset | null = null;
 
 self.onmessage = (event: MessageEvent<CsvWorkerRequest>) => {
-  const { id, csvText } = event.data || {};
+  const payload = event.data;
+  if (!payload || typeof payload.id !== 'number') return;
+
+  const { id } = payload;
+
   try {
-    const cleaned = stripBom(String(csvText || ''));
+    if (payload.type === 'setSheets') {
+      if (!cachedParsed || cachedParsed.signature !== payload.signature) {
+        cachedParsed = parseSheetsSnapshot(payload.rawSheets, payload.signature);
+      }
+      self.postMessage({ id, ok: true, signature: payload.signature });
+      return;
+    }
+
+    if (payload.type === 'aggregate') {
+      if (!cachedParsed || cachedParsed.signature !== payload.signature) {
+        if (!payload.rawSheets) {
+          self.postMessage({ id, error: 'CACHE_MISS' });
+          return;
+        }
+        cachedParsed = parseSheetsSnapshot(payload.rawSheets, payload.signature);
+      }
+      const data = aggregateFromParsed(cachedParsed, payload.params || {});
+      self.postMessage({ id, data });
+      return;
+    }
+
+    // Default: parseCsv
+    const cleaned = stripBom(String((payload as { csvText?: string }).csvText || ''));
     if (!cleaned.trim()) {
       self.postMessage({ id, rows: [], errors: [] });
       return;

@@ -1,5 +1,6 @@
-import React from 'react';
-import { Filter, Calendar, ChevronDown, Search, RotateCcw, RefreshCw } from 'lucide-react';
+import React, { useState } from 'react';
+import { Filter, Calendar, ChevronDown, Search, RotateCcw, RefreshCw, AlertCircle } from 'lucide-react';
+import { DroppedRowsSummary } from '../types';
 
 interface SubHeaderProps {
   lastSync: string;
@@ -20,6 +21,10 @@ interface SubHeaderProps {
   activeTab: 'CCTV' | 'OVER_SLA' | 'RATING' | 'ANOMALI';
   onForceRefresh?: () => void;
   isRefreshing?: boolean;
+  droppedRows?: DroppedRowsSummary;
+  dataTimestamp?: number;
+  fromCache?: boolean;
+  isStale?: boolean;
 }
 
 export const SubHeader: React.FC<SubHeaderProps> = ({ 
@@ -40,8 +45,28 @@ export const SubHeader: React.FC<SubHeaderProps> = ({
   onEndDateChange,
   activeTab,
   onForceRefresh,
-  isRefreshing
+  isRefreshing,
+  droppedRows,
+  dataTimestamp,
+  fromCache,
+  isStale
 }) => {
+  const [showDroppedDetail, setShowDroppedDetail] = useState(false);
+  const totalDropped = (droppedRows?.woTotal || 0) + (droppedRows?.poTotal || 0);
+  const woReasonEntries = Object.entries<number>(droppedRows?.woReasons || {}).sort((a, b) => b[1] - a[1]);
+  const poReasonEntries = Object.entries<number>(droppedRows?.poReasons || {}).sort((a, b) => b[1] - a[1]);
+  const formattedDataTime = dataTimestamp
+    ? new Date(dataTimestamp).toLocaleString('id-ID', {
+        day: '2-digit',
+        month: '2-digit',
+        year: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: false,
+      }).replace(/\./g, ':')
+    : lastSync;
+
   return (
     <div className="bg-white border-b border-gray-200 px-6 py-4 flex flex-wrap items-center justify-between gap-4">
       <div className="flex flex-wrap items-center gap-6">
@@ -85,9 +110,80 @@ export const SubHeader: React.FC<SubHeaderProps> = ({
             <span className="text-[8px] font-bold text-amber-600 leading-none">({poLastDate})</span>
           </div>
 
-          <div className="flex items-center gap-2 text-gray-400 pl-2">
-            <RefreshCw size={11} className="animate-spin-slow" />
-            <span className="text-[9px] font-black uppercase tracking-wider">TERAKHIR SINKRONISASI: {lastSync}</span>
+          {droppedRows && totalDropped > 0 && (
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setShowDroppedDetail(prev => !prev)}
+                className="bg-rose-50 hover:bg-rose-100 border border-rose-200 px-3 py-1 rounded-full flex items-center gap-1.5 shadow-sm transition-colors"
+                title="Lihat rincian baris yang dibuang saat pembacaan data"
+              >
+                <AlertCircle size={10} className="text-rose-500" />
+                <span className="text-[9px] font-black tracking-wider uppercase text-rose-600">DIBUANG:</span>
+                <span className="text-[10px] font-black text-rose-900 leading-none">{totalDropped}</span>
+                <span className="text-[8px] font-bold text-rose-500 leading-none">(WO:{droppedRows.woTotal} / PO:{droppedRows.poTotal})</span>
+              </button>
+
+              {showDroppedDetail && (
+                <div className="absolute top-full left-0 mt-2 w-72 bg-white border border-gray-200 rounded-xl shadow-xl z-[120] p-3 text-left">
+                  <div className="flex items-center justify-between border-b border-gray-100 pb-1.5 mb-2">
+                    <span className="text-[10px] font-black uppercase tracking-wider text-brand-primary">
+                      Rincian Baris Dibuang
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setShowDroppedDetail(false)}
+                      className="text-[9px] font-bold text-gray-400 hover:text-gray-700"
+                    >
+                      TUTUP
+                    </button>
+                  </div>
+
+                  {woReasonEntries.length > 0 && (
+                    <div className="mb-2">
+                      <p className="text-[9px] font-black uppercase text-blue-600 mb-1">WO ({droppedRows.woTotal} baris)</p>
+                      <div className="space-y-0.5">
+                        {woReasonEntries.map(([reason, count]) => (
+                          <div key={`wo-${reason}`} className="flex items-center justify-between gap-2 text-[10px] text-gray-700">
+                            <span className="truncate">{reason}</span>
+                            <span className="font-black text-gray-900 shrink-0">{count}</span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {poReasonEntries.length > 0 && (
+                    <div>
+                      <p className="text-[9px] font-black uppercase text-amber-600 mb-1">PO ({droppedRows.poTotal} baris)</p>
+                      <div className="space-y-0.5">
+                        {poReasonEntries.map(([reason, count]) => (
+                          <div key={`po-${reason}`} className="flex items-center justify-between gap-2 text-[10px] text-gray-700">
+                            <span className="truncate">{reason}</span>
+                            <span className="font-black text-gray-900 shrink-0">{count}</span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center gap-2 text-gray-400 pl-2">
+            <RefreshCw size={11} className={isRefreshing ? "animate-spin text-brand-secondary" : "animate-spin-slow"} />
+            <span className="text-[9px] font-black uppercase tracking-wider" title={`Waktu data: ${formattedDataTime}`}>
+              DATA: {formattedDataTime}
+            </span>
+            {(isStale || fromCache) && (
+              <span
+                className="bg-amber-100 border border-amber-300 text-amber-800 px-2 py-0.5 rounded-full text-[8px] font-black uppercase tracking-wider"
+                title={isStale ? "Data sudah lebih dari 5 menit atau gagal diperbarui" : "Menampilkan cache lokal sambil memperbarui di latar belakang"}
+              >
+                {isStale ? "DATA LAMA" : "CACHE"}
+              </span>
+            )}
           </div>
         </div>
       </div>
