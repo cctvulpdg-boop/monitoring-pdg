@@ -1,6 +1,7 @@
 export interface CCTVUsage {
   no: number;
   namaPetugas: string;
+  regu: string;
   ulp: string;
   jumlahWoTotal: number;
   totalWoPakaiCctv: number;
@@ -29,6 +30,8 @@ export interface DashboardData {
     woLastDate: string;
     poRowsCount: number;
     poLastDate: string;
+    syncWarning?: string;
+    staleSheets?: string[];
   };
   allUlps: string[];
   allPoskos: string[];
@@ -38,10 +41,13 @@ export interface DashboardData {
   rating: RatingData;
   rawWoRows: any[][];
   rawPoRows: any[][];
+  reguPerformance: ReguPerformance[];
+  allWoRows: any[][];
+  allPoRows: any[][];
   woHeaders: string[];
   poHeaders: string[];
-  woIndices: { name: number; ulp: number; cctv: number; tglLapor: number; tglPengerjaan: number; tglSelesai: number; source: number; reporter: number; shift: number; rpt: number; rct: number; apktNo?: number };
-  poIndices: { name: number; ulp: number; cctv: number; id?: number };
+  woIndices: { name: number; ulp: number; cctv: number; tglLapor: number; tglPengerjaan: number; tglSelesai: number; source: number; reporter: number; shift: number; rpt: number; rct: number; apktNo?: number; regu?: number };
+  poIndices: { name: number; ulp: number; cctv: number; id?: number; regu?: number };
 }
 
 export interface OverSLAData {
@@ -115,6 +121,7 @@ export interface OfficerRating {
 
 export interface OfficerPerformance {
   name: string;
+  regu: string;
   ulp: string;
   jumlahWoTotal: number;
   totalWoPakaiCctv: number;
@@ -138,4 +145,16 @@ export interface ULPPerformance {
 export interface AnomaliData extends Partial<DashboardData> {
   anomaliList?: any[][];
   totalAnomali?: number;
+}
+
+export interface ReguPerformance {
+  regu: string;
+  ulp: string;
+  jumlahWoTotal: number;
+  totalWoPakaiCctv: number;
+  persenWo: string;
+  jumlahPoTotal: number;
+  totalPoPakaiCctv: number;
+  persenPo: string;
+  persenPenggunaanCctv: string;
 }

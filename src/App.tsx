@@ -7,6 +7,7 @@ import { POUP3Card } from './components/POUP3Card.tsx';
 import { ULPPOStatsCard } from './components/ULPPOStatsCard.tsx';
 import { PerformanceTable } from './components/PerformanceTable.tsx';
 import { ULPPerformanceTable } from './components/ULPPerformanceTable.tsx';
+import { ReguPerformanceTable } from './components/ReguPerformanceTable.tsx';
 import { DetailModal } from './components/DetailModal.tsx';
 import { OverSLAPage } from './components/OverSLAPage.tsx';
 import { RatingPage } from './components/RatingPage.tsx';
@@ -20,21 +21,6 @@ export default function App() {
   const [data, setData] = useState<DashboardData | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [selectedUlp, setSelectedUlp] = useState("");
-  const [startDate, setStartDate] = useState("");
-  const [endDate, setEndDate] = useState("");
-  const [activeTab, setActiveTab] = useState<'CCTV' | 'OVER_SLA' | 'RATING' | 'ANOMALI'>('CCTV');
-  const [modalOpen, setModalOpen] = useState(false);
-  const [modalTitle, setModalTitle] = useState("");
-  const [modalHeaders, setModalHeaders] = useState<string[]>([]);
-  const [modalRows, setModalRows] = useState<any[][]>([]);
-  const latestRequestIdRef = useRef(0);
-  
-  // Clear filter when changing tabs since the filter source (ULP vs Posko) changes
-  useEffect(() => {
-    setSelectedUlp("");
-  }, [activeTab]);
-
   const formatDateForQuery = (date: Date) => {
     const year = date.getFullYear();
     const month = String(date.getMonth() + 1).padStart(2, '0');
@@ -42,13 +28,27 @@ export default function App() {
     return `${year}-${month}-${day}`;
   };
 
-  // Set default date range to current month on initial load
-  useEffect(() => {
+  const getInitialDates = () => {
     const now = new Date();
     const firstDay = new Date(now.getFullYear(), now.getMonth(), 1);
-    setStartDate(formatDateForQuery(firstDay));
-    setEndDate(formatDateForQuery(now));
-  }, []);
+    return { start: formatDateForQuery(firstDay), end: formatDateForQuery(now) };
+  };
+
+  const [selectedUlp, setSelectedUlp] = useState("");
+  const [startDate, setStartDate] = useState(() => getInitialDates().start);
+  const [endDate, setEndDate] = useState(() => getInitialDates().end);
+  const [activeTab, setActiveTab] = useState<'CCTV' | 'OVER_SLA' | 'RATING' | 'ANOMALI'>('CCTV');
+  const [modalOpen, setModalOpen] = useState(false);
+  const [modalTitle, setModalTitle] = useState("");
+  const [modalHeaders, setModalHeaders] = useState<string[]>([]);
+  const [modalRows, setModalRows] = useState<any[][]>([]);
+  const latestRequestIdRef = useRef(0);
+  const hasDataRef = useRef(false);
+  
+  // Clear filter when changing tabs since the filter source (ULP vs Posko) changes
+  useEffect(() => {
+    setSelectedUlp("");
+  }, [activeTab]);
 
   // Memoized filter logic
   const filteredData = React.useMemo(() => {
@@ -108,6 +108,11 @@ export default function App() {
       : data.ulpPerformance
     ).sort((a, b) => getAvg(b) - getAvg(a));
 
+    const filteredReguPerf = (selectedUlp
+      ? (data.reguPerformance || []).filter(r => cleanUlp(r.ulp) === targetUlp)
+      : (data.reguPerformance || [])
+    ).sort((a, b) => getAvg(b) - getAvg(a));
+
     const filteredOfficerPerf = (selectedUlp
       ? data.officerPerformance.filter(o => cleanUlp(o.ulp) === targetUlp)
       : data.officerPerformance
@@ -149,6 +154,7 @@ export default function App() {
       anomaliList: filteredAnomaliList,
       totalAnomali: filteredAnomaliList ? filteredAnomaliList.length : data.totalAnomali,
       ulpPerformance: filteredUlpPerf,
+      reguPerformance: filteredReguPerf,
       officerPerformance: filteredOfficerPerf,
       summary: calculatedSummary,
       overSla: filteredOverSla,
@@ -196,7 +202,7 @@ export default function App() {
     return data.allUlps || [];
   }, [data]);
 
-  const handleDetailClick = (type: 'WO' | 'PO', identifier: string, isUlp: boolean, isCctv: boolean) => {
+  const handleDetailClick = (type: 'WO' | 'PO', identifier: string, isUlp: boolean, isCctv: boolean, isRegu = false) => {
     if (!data) return;
 
     const cleanUlp = (name: any) => {
@@ -214,7 +220,9 @@ export default function App() {
     };
 
     const headers = type === 'WO' ? data.woHeaders : data.poHeaders;
-    const rawRows = type === 'WO' ? data.rawWoRows : data.rawPoRows;
+    const rawRows = isRegu
+      ? (type === 'WO' ? (data.allWoRows || data.rawWoRows) : (data.allPoRows || data.rawPoRows))
+      : (type === 'WO' ? data.rawWoRows : data.rawPoRows);
     const indices = type === 'WO' ? data.woIndices : data.poIndices;
 
     // Build officer to ULP map for fallback
@@ -233,10 +241,21 @@ export default function App() {
       });
     }
 
-    // 2. Filter by ULP or Officer
+    // 2. Filter by REGU, ULP, or Officer
     const activeUlpFilter = (identifier === "UP3" || identifier === "ALL") ? selectedUlp : (isUlp ? identifier : "");
 
-    if (activeUlpFilter && activeUlpFilter !== "ALL") {
+    if (isRegu) {
+      const targetRegu = cleanUlp(identifier);
+      const reguIdx = indices.regu !== undefined && indices.regu !== -1
+        ? indices.regu
+        : headers.findIndex(h => String(h || "").toLowerCase().includes("regu"));
+      if (reguIdx !== -1) {
+        filteredRows = filteredRows.filter(row => {
+          return cleanUlp(row[reguIdx]) === targetRegu;
+        });
+      }
+      setModalTitle(`DETAIL DATA ${type}${isCctv ? ' (CCTV)' : ''} - REGU: ${identifier}`);
+    } else if (activeUlpFilter && activeUlpFilter !== "ALL") {
       const targetUlp = cleanUlp(activeUlpFilter);
       filteredRows = filteredRows.filter(row => {
         let rowUlp = "";
@@ -265,7 +284,7 @@ export default function App() {
     if (isUlp || identifier === "UP3" || identifier === "ALL") {
       let idIdx = -1;
       if (type === 'WO') {
-        idIdx = (indices.apktNo !== undefined && indices.apktNo !== null && indices.apktNo !== -1) ? indices.apktNo : -1;
+        idIdx = (data.woIndices.apktNo !== undefined && data.woIndices.apktNo !== null && data.woIndices.apktNo !== -1) ? data.woIndices.apktNo : -1;
         if (idIdx === -1) {
           idIdx = headers.findIndex(h => {
             const s = String(h || "").toLowerCase();
@@ -273,7 +292,7 @@ export default function App() {
           });
         }
       } else {
-        idIdx = (indices as any).id !== undefined && (indices as any).id !== null && (indices as any).id !== -1 ? (indices as any).id : -1;
+        idIdx = (data.poIndices.id !== undefined && data.poIndices.id !== null && data.poIndices.id !== -1) ? data.poIndices.id : -1;
         if (idIdx === -1) {
           idIdx = headers.findIndex(h => {
             const s = String(h || "").toLowerCase();
@@ -405,24 +424,29 @@ export default function App() {
     setModalOpen(true);
   };
 
+  useEffect(() => {
+    hasDataRef.current = data !== null;
+  }, [data]);
+
   const handleForceRefresh = async () => {
     setIsRefreshing(true);
     const reqId = ++latestRequestIdRef.current;
     try {
-      await GoogleSheetsService.triggerAppsScriptSync();
+      // Trigger Apps Script sync without blocking if the endpoint is slow
+      GoogleSheetsService.triggerAppsScriptSync().catch(() => false);
       const result = await GoogleSheetsService.fetchData(startDate, endDate, selectedUlp, true);
       if (reqId !== latestRequestIdRef.current) return;
-      const hasData = result.officerPerformance.length > 0 || result.summary.dataAktif > 0;
-      if (!hasData) {
-        setError("Tidak ada data yang ditemukan untuk rentang tanggal ini.");
+      const hasRows = result.rawWoRows.length > 0 || result.rawPoRows.length > 0 || result.officerPerformance.length > 0;
+      if (!hasRows) {
+        setError(result.summary.syncWarning || "Tidak ada data yang ditemukan untuk rentang tanggal ini.");
       } else {
-        setError(null);
+        setError(result.summary.syncWarning || null);
       }
       setData(result);
-    } catch (err) {
+    } catch (err: any) {
       if (reqId !== latestRequestIdRef.current) return;
       console.error("Failed to force refresh data:", err);
-      setError("Gagal melakukan sinkronisasi dengan Google Sheets.");
+      setError(err?.message || "Gagal melakukan sinkronisasi dengan Google Sheets.");
     } finally {
       if (reqId === latestRequestIdRef.current) {
         setIsRefreshing(false);
@@ -433,24 +457,24 @@ export default function App() {
   useEffect(() => {
     const loadData = async (showLoading = false) => {
       const reqId = ++latestRequestIdRef.current;
-      const needsFullLoader = !data || (showLoading && !isRefreshing);
-      
+      const needsFullLoader = !hasDataRef.current || showLoading;
+
       if (needsFullLoader) setIsRefreshing(true);
-      
+
       try {
         const result = await GoogleSheetsService.fetchData(startDate, endDate, selectedUlp);
         if (reqId !== latestRequestIdRef.current) return;
-        const hasData = result.officerPerformance.length > 0 || result.summary.dataAktif > 0;
-        if (!hasData) {
-          setError("Tidak ada data yang ditemukan untuk rentang tanggal ini.");
+        const hasRows = result.rawWoRows.length > 0 || result.rawPoRows.length > 0 || result.officerPerformance.length > 0;
+        if (!hasRows) {
+          setError(result.summary.syncWarning || "Tidak ada data yang ditemukan untuk rentang tanggal ini.");
         } else {
-          setError(null);
+          setError(result.summary.syncWarning || null);
         }
         setData(result);
-      } catch (err) {
+      } catch (err: any) {
         if (reqId !== latestRequestIdRef.current) return;
         console.error("Failed to fetch data:", err);
-        setError("Gagal menghubungkan ke Google Sheets.");
+        setError(err?.message || "Gagal menghubungkan ke Google Sheets.");
       } finally {
         if (reqId === latestRequestIdRef.current) {
           setIsRefreshing(false);
@@ -458,9 +482,24 @@ export default function App() {
       }
     };
 
-    loadData(!data);
-    const interval = setInterval(() => loadData(false), 30000);
-    return () => clearInterval(interval);
+    loadData(!hasDataRef.current);
+
+    const interval = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      loadData(false);
+    }, 30000);
+
+    const handleVisibilityChange = () => {
+      if (typeof document !== 'undefined' && !document.hidden) {
+        loadData(false);
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
   }, [startDate, endDate, selectedUlp]);
 
   if (error && !data) {
@@ -538,6 +577,18 @@ export default function App() {
       />
       
       <main className="flex-1 p-6 flex flex-col gap-6 overflow-x-hidden">
+        {error && data && (
+          <div className="bg-amber-50 border border-amber-200 text-amber-900 px-4 py-2.5 rounded-xl flex items-center justify-between gap-4 text-xs font-bold shadow-sm">
+            <span>{error}</span>
+            <button
+              onClick={handleForceRefresh}
+              disabled={isRefreshing}
+              className="shrink-0 bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white px-3 py-1.5 rounded-lg text-[10px] font-black tracking-wider uppercase transition-colors"
+            >
+              Coba Lagi
+            </button>
+          </div>
+        )}
         <AnimatePresence mode="wait">
           <motion.div
             key={startDate + endDate + selectedUlp + activeTab}
@@ -572,6 +623,10 @@ export default function App() {
                   <ULPPerformanceTable 
                     data={filteredData?.ulpPerformance || []} 
                     onDetailClick={(type, ulp, isCctv) => handleDetailClick(type, ulp, true, isCctv)}
+                  />
+                  <ReguPerformanceTable 
+                    data={filteredData?.reguPerformance || []} 
+                    onDetailClick={(type, regu, isCctv) => handleDetailClick(type, regu, false, isCctv, true)}
                   />
                 </div>
 

@@ -1,95 +1,729 @@
-import { DashboardData, OfficerPerformance, CCTVUsage, OfficerRating, KPRating, ULPRating } from "../types.ts";
+import { DashboardData, OfficerPerformance, CCTVUsage, OfficerRating, KPRating, ULPRating, ReguPerformance } from "../types.ts";
 import Papa from "papaparse";
+import { getAllStoredSheets, putStoredSheetsBatch, StoredSheetRecord } from "./sheetCacheDb.ts";
+
+type SheetKey = "WO" | "PO" | "PETUGAS" | "ULP" | "POSKO" | "RATING" | "CCTV_DATA" | "REGU" | "ANOMALI";
+
+interface SheetConfig {
+  key: SheetKey;
+  sheetName: string;
+  aliases: string[];
+  required: boolean;
+  cacheTtlMs: number;
+}
+
+interface RawSheetsSnapshot {
+  woRows: any[][];
+  poRows: any[][];
+  petugasRows: any[][];
+  ulpRows: any[][];
+  poskoRows: any[][];
+  ratingRows: any[][];
+  cctvDataRows: any[][];
+  reguRows: any[][];
+  anomaliRows: any[][];
+}
+
+interface FetchBatchResult {
+  data: RawSheetsSnapshot;
+  staleSheets: string[];
+  syncWarning?: string;
+}
+
+const SHEET_CONFIGS: SheetConfig[] = [
+  { key: "WO", sheetName: "WO", aliases: ["WO", "DATA WO", "WORK ORDER"], required: true, cacheTtlMs: 30_000 },
+  { key: "PO", sheetName: "PO", aliases: ["PO", "DATA PO"], required: true, cacheTtlMs: 30_000 },
+  { key: "PETUGAS", sheetName: "PETUGAS", aliases: ["PETUGAS", "DATA PETUGAS", "OFFICER"], required: true, cacheTtlMs: 10 * 60_000 },
+  { key: "ULP", sheetName: "ULP", aliases: ["ULP", "DATA ULP", "UNIT"], required: true, cacheTtlMs: 10 * 60_000 },
+  { key: "POSKO", sheetName: "POSKO", aliases: ["POSKO", "DATA POSKO", "KP"], required: true, cacheTtlMs: 10 * 60_000 },
+  { key: "RATING", sheetName: "RATING", aliases: ["RATING", "DATA RATING"], required: false, cacheTtlMs: 60_000 },
+  { key: "CCTV_DATA", sheetName: "CCTV_DATA", aliases: ["CCTV_DATA", "CCTV DATA", "CCTV"], required: false, cacheTtlMs: 60_000 },
+  { key: "REGU", sheetName: "REGU", aliases: ["REGU", "DATA REGU", "TIM"], required: false, cacheTtlMs: 10 * 60_000 },
+  { key: "ANOMALI", sheetName: "ANOMALI", aliases: ["ANOMALI", "DATA ANOMALI"], required: false, cacheTtlMs: 60_000 },
+];
+
+const RETRYABLE_STATUS_CODES = new Set([408, 425, 429, 500, 502, 503, 504]);
+const DAY_NAME_REGEX = /^(senin|selasa|rabu|kamis|jum['’]?at|sabtu|minggu|sen|sel|rab|kam|jum|sab|min|monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|wed|thu|fri|sat|sun)[,\s]+/i;
 
 export class GoogleSheetsService {
   private static SPREADSHEET_ID = "1k1EH5iAhbDhp1Ns4sBiE9uJmWdf_-Y1GdBSU5O89nk4";
-  private static petugasCache: any[][] | null = null;
-  private static ulpCache: any[][] | null = null;
-  
-  // Cache for raw data to make filtering smoother
+  private static petugasCache: { rows: any[][]; fetchedAt: number } | null = null;
+  private static ulpCache: { rows: any[][]; fetchedAt: number } | null = null;
+
+  // Per-sheet known-good memory cache
+  private static sheetCache = new Map<SheetKey, { rows: any[][]; fetchedAt: number; signature: string }>();
+  private static idbHydrated = false;
+  private static idbHydratePromise: Promise<void> | null = null;
+
+  // Track XLSX endpoint availability so we don't stall every poll if CORS/publish blocks it
+  private static xlsxDisabledUntil = 0;
+
+  // Generation-aware in-flight deduplication so force-refresh supersedes hanging requests
+  private static fetchGeneration = 0;
+  private static inFlightFetch: { gen: number; promise: Promise<FetchBatchResult> } | null = null;
+
+  // Cache for raw snapshot to make filtering smoother
   private static rawDataCache: {
-    data: {
-      woRows: any[][],
-      poRows: any[][],
-      petugasRows: any[][],
-      ulpRows: any[][],
-      poskoRows: any[][],
-      ratingRows: any[][],
-      cctvDataRows?: any[][],
-      reguRows?: any[][],
-      anomaliRows?: any[][]
-    },
-    timestamp: number
+    data: RawSheetsSnapshot;
+    timestamp: number;
+    staleSheets: string[];
+    syncWarning?: string;
   } | null = null;
 
-  // In-flight deduplication to avoid multiple simultaneous requests to Google Sheets
-  private static inFlightFetchPromise: Promise<{
-    woRows: any[][],
-    poRows: any[][],
-    petugasRows: any[][],
-    ulpRows: any[][],
-    poskoRows: any[][],
-    ratingRows: any[][],
-    cctvDataRows: any[][],
-    reguRows: any[][],
-    anomaliRows: any[][]
-  }> | null = null;
+  // Dedicated CSV worker for off-main-thread parsing (with safe main-thread fallback)
+  private static csvWorker: Worker | null = null;
+  private static csvWorkerFailed = false;
+  private static csvWorkerSeq = 0;
+  private static csvWorkerPending = new Map<number, {
+    resolve: (rows: any[][]) => void;
+    reject: (err: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
+  }>();
 
-  // Cache for date-filtered rows to speed up ULP filtering
-  private static dateFilteredCache: {
-    woRows: any[][],
-    poRows: any[][],
-    startDate?: string,
-    endDate?: string
-  } | null = null;
+  private static stripBom(text: string): string {
+    if (!text) return "";
+    return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+  }
 
-  private static async fetchSheetDataRaw(sheetName: string): Promise<any[][]> {
-    const endpoints = [
-      `https://docs.google.com/spreadsheets/d/${this.SPREADSHEET_ID}/gviz/tq?tqx=out:csv&sheet=${encodeURIComponent(sheetName)}`,
-      `https://docs.google.com/spreadsheets/d/${this.SPREADSHEET_ID}/export?format=csv&sheet=${encodeURIComponent(sheetName)}`,
-      `https://docs.google.com/spreadsheets/d/${this.SPREADSHEET_ID}/pub?output=csv&sheet=${encodeURIComponent(sheetName)}`
-    ];
+  private static sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
 
-    for (const url of endpoints) {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 12000);
-      try {
-        const response = await fetch(url, { cache: 'no-store', signal: controller.signal });
-        clearTimeout(timeoutId);
+  private static normalizeSheetTitle(name: string): string {
+    return String(name || "")
+      .replace(/^\uFEFF/, "")
+      .toUpperCase()
+      .replace(/[_\s-]+/g, "")
+      .trim();
+  }
 
-        if (!response.ok) {
-          continue;
-        }
-        
-        const csvText = await response.text();
-        
-        // If we get HTML, it means we're likely being redirected to a login page or error page
-        if (!csvText || csvText.trim().startsWith('<!DOCTYPE html>') || csvText.includes('<html') || csvText.includes('google-signin')) {
-          continue;
-        }
+  private static cleanHeaderCell(val: any): string {
+    return String(val ?? "")
+      .replace(/^\uFEFF/, "")
+      .replace(/\u00a0/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .toLowerCase();
+  }
 
-        const parsed = await new Promise<any[][]>((resolve, reject) => {
-          Papa.parse(csvText, {
-            header: false,
-            skipEmptyLines: true,
-            complete: (results) => {
-              if (results.data && results.data.length > 0) {
-                resolve(results.data as any[][]);
-              } else {
-                resolve([]);
+  private static isValidHtmlOrErrorResponse(text: string): boolean {
+    if (!text) return true;
+    const sample = text.slice(0, 1500).trim().toLowerCase();
+    return (
+      sample.startsWith("<!doctype html") ||
+      sample.startsWith("<html") ||
+      sample.includes("<head>") ||
+      sample.includes("google-signin") ||
+      sample.includes("accounts.google.com/servicelogin") ||
+      sample.includes("google.visualization.query.setresponse")
+    );
+  }
+
+  private static computeRowsSignature(rows: any[][]): string {
+    if (!rows || rows.length === 0) return "empty";
+    const firstNonEmpty = rows.find((r) => Array.isArray(r) && r.some((c) => String(c ?? "").trim() !== "")) || [];
+    const headerSig = firstNonEmpty.slice(0, 20).map((c) => String(c ?? "").trim()).join("|");
+    const sampleRow = rows.length > 1 && Array.isArray(rows[1])
+      ? rows[1].slice(0, 12).map((c) => String(c ?? "").trim()).join("|")
+      : "";
+    const tailRow = rows.length > 2 && Array.isArray(rows[rows.length - 1])
+      ? rows[rows.length - 1].slice(0, 8).map((c) => String(c ?? "").trim()).join("|")
+      : "";
+    return `${rows.length}::${headerSig}::${sampleRow}::${tailRow}`;
+  }
+
+  private static hasMeaningfulRows(rows: any[][] | undefined | null): rows is any[][] {
+    return Array.isArray(rows) && rows.length > 0 && rows.some((r) => Array.isArray(r) && r.some((c) => String(c ?? "").trim() !== ""));
+  }
+
+  private static isValidCachedRowsForSheet(key: SheetKey, rows: any[][]): boolean {
+    if (!this.hasMeaningfulRows(rows)) return false;
+    if (key === "WO" || key === "PO") {
+      return rows.length > 1;
+    }
+    return true;
+  }
+
+  private static async hydrateFromIndexedDb(): Promise<void> {
+    if (this.idbHydrated) return;
+    if (!this.idbHydratePromise) {
+      this.idbHydratePromise = (async () => {
+        try {
+          const records = await getAllStoredSheets();
+          for (const rec of records) {
+            const key = rec.sheetName.toUpperCase() as SheetKey;
+            if (!SHEET_CONFIGS.some((c) => c.key === key)) continue;
+            if (Array.isArray(rec.rows) && this.hasMeaningfulRows(rec.rows) && !this.sheetCache.has(key)) {
+              this.sheetCache.set(key, {
+                rows: rec.rows,
+                fetchedAt: rec.fetchedAt || 0,
+                signature: this.computeRowsSignature(rec.rows),
+              });
+              if (key === "PETUGAS" && rec.rows.length > 1 && !this.petugasCache) {
+                this.petugasCache = { rows: rec.rows, fetchedAt: rec.fetchedAt || 0 };
               }
-            },
-            error: (error: any) => reject(error),
-          });
+              if (key === "ULP" && rec.rows.length > 1 && !this.ulpCache) {
+                this.ulpCache = { rows: rec.rows, fetchedAt: rec.fetchedAt || 0 };
+              }
+            }
+          }
+        } catch {
+          // Non-fatal: IndexedDB may be disabled in private mode / restricted iframes
+        } finally {
+          this.idbHydrated = true;
+          this.idbHydratePromise = null;
+        }
+      })();
+    }
+    return this.idbHydratePromise;
+  }
+
+  private static persistUpdatedSheets(entries: Array<{ key: SheetKey; rows: any[][]; fetchedAt: number }>): void {
+    if (entries.length === 0) return;
+    const records: StoredSheetRecord[] = entries.map((e) => ({
+      sheetName: e.key,
+      rows: e.rows,
+      etag: this.computeRowsSignature(e.rows),
+      fetchedAt: e.fetchedAt,
+    }));
+    // Fire-and-forget so UI isn't blocked by IndexedDB I/O
+    putStoredSheetsBatch(records).catch(() => {});
+  }
+
+  private static getOrCreateCsvWorker(): Worker | null {
+    if (this.csvWorkerFailed || typeof Worker === "undefined") return null;
+    if (this.csvWorker) return this.csvWorker;
+    try {
+      const worker = new Worker(new URL("./csvWorker.ts", import.meta.url), { type: "module" });
+      worker.onmessage = (event: MessageEvent<{ id: number; rows?: any[][]; error?: string; errors?: string[] }>) => {
+        const { id, rows, error } = event.data || {};
+        const pending = this.csvWorkerPending.get(id);
+        if (!pending) return;
+        clearTimeout(pending.timer);
+        this.csvWorkerPending.delete(id);
+        if (error) {
+          pending.reject(new Error(error));
+        } else {
+          pending.resolve(Array.isArray(rows) ? rows : []);
+        }
+      };
+      worker.onerror = () => {
+        this.csvWorkerFailed = true;
+        this.csvWorkerPending.forEach((p) => {
+          clearTimeout(p.timer);
+          p.reject(new Error("CSV worker failed"));
         });
-        return parsed;
-      } catch (error) {
-        clearTimeout(timeoutId);
-        // Silent error, try next endpoint
+        this.csvWorkerPending.clear();
+        worker.terminate();
+        this.csvWorker = null;
+      };
+      this.csvWorker = worker;
+      return worker;
+    } catch {
+      this.csvWorkerFailed = true;
+      return null;
+    }
+  }
+
+  private static async parseCsvText(csvText: string): Promise<any[][]> {
+    const cleaned = this.stripBom(csvText);
+    if (!cleaned.trim()) return [];
+
+    // Use worker only for larger CSV payloads to avoid worker messaging overhead on tiny sheets
+    if (cleaned.length > 80_000) {
+      const worker = this.getOrCreateCsvWorker();
+      if (worker) {
+        try {
+          const rows = await new Promise<any[][]>((resolve, reject) => {
+            const id = ++this.csvWorkerSeq;
+            const timer = setTimeout(() => {
+              this.csvWorkerPending.delete(id);
+              reject(new Error("CSV worker timeout"));
+            }, 15_000);
+            this.csvWorkerPending.set(id, { resolve, reject, timer });
+            worker.postMessage({ id, csvText: cleaned });
+          });
+          return rows;
+        } catch {
+          // Fall through cleanly to main-thread Papa.parse
+        }
       }
     }
 
-    return [];
+    return new Promise<any[][]>((resolve, reject) => {
+      Papa.parse(cleaned, {
+        header: false,
+        skipEmptyLines: "greedy",
+        complete: (results) => {
+          resolve(Array.isArray(results.data) ? (results.data as any[][]) : []);
+        },
+        error: (error: any) => reject(error instanceof Error ? error : new Error(String(error))),
+      });
+    });
+  }
+
+  private static isDateNumberFormat(fmt?: string): boolean {
+    if (!fmt) return false;
+    // Remove quoted literal strings and bracketed metadata like [Red], [$Rp-421]
+    const stripped = fmt
+      .replace(/"[^"]*"/g, "")
+      .replace(/\\./g, "")
+      .replace(/\[[^\]]*\]/g, "")
+      .toLowerCase();
+    return /[ymdhs]/.test(stripped) && !/^[0#.,%e+-\s/()]+$/.test(stripped);
+  }
+
+  private static formatSerialToIso(serial: number, ssf: any): string {
+    const parsed = ssf?.parse_date_code ? ssf.parse_date_code(serial) : null;
+    if (!parsed || !parsed.y || !parsed.m || !parsed.d) {
+      const totalSeconds = Math.round((serial - 25569) * 86400);
+      const dUtc = new Date(totalSeconds * 1000);
+      const y = dUtc.getUTCFullYear();
+      const m = String(dUtc.getUTCMonth() + 1).padStart(2, "0");
+      const d = String(dUtc.getUTCDate()).padStart(2, "0");
+      const hh = String(dUtc.getUTCHours()).padStart(2, "0");
+      const mm = String(dUtc.getUTCMinutes()).padStart(2, "0");
+      const ss = String(dUtc.getUTCSeconds()).padStart(2, "0");
+      return hh === "00" && mm === "00" && ss === "00"
+        ? `${y}-${m}-${d}`
+        : `${y}-${m}-${d} ${hh}:${mm}:${ss}`;
+    }
+    const y = String(parsed.y).padStart(4, "0");
+    const m = String(parsed.m).padStart(2, "0");
+    const d = String(parsed.d).padStart(2, "0");
+    const hh = String(parsed.H || 0).padStart(2, "0");
+    const mm = String(parsed.M || 0).padStart(2, "0");
+    const ss = String(Math.round(parsed.S || 0)).padStart(2, "0");
+    return hh === "00" && mm === "00" && ss === "00"
+      ? `${y}-${m}-${d}`
+      : `${y}-${m}-${d} ${hh}:${mm}:${ss}`;
+  }
+
+  private static extractWorksheetRows(worksheet: any, XLSX: any): any[][] {
+    if (!worksheet || !worksheet["!ref"]) return [];
+    const range = XLSX.utils.decode_range(worksheet["!ref"]);
+    const rows: any[][] = [];
+
+    for (let r = range.s.r; r <= range.e.r; r++) {
+      const row: any[] = [];
+      let hasContent = false;
+      for (let c = range.s.c; c <= range.e.c; c++) {
+        const addr = XLSX.utils.encode_cell({ r, c });
+        const cell = worksheet[addr];
+        if (!cell || cell.t === "z" || cell.t === "e") {
+          row.push("");
+          continue;
+        }
+
+        let value = "";
+        if (cell.t === "s") {
+          value = this.stripBom(String(cell.v ?? "")).replace(/\r/g, "");
+        } else if (cell.t === "b") {
+          value = cell.v ? "TRUE" : "FALSE";
+        } else if (cell.t === "d" && cell.v instanceof Date && !isNaN(cell.v.getTime())) {
+          const dt = cell.v;
+          const y = dt.getFullYear();
+          const m = String(dt.getMonth() + 1).padStart(2, "0");
+          const d = String(dt.getDate()).padStart(2, "0");
+          const hh = String(dt.getHours()).padStart(2, "0");
+          const mm = String(dt.getMinutes()).padStart(2, "0");
+          const ss = String(dt.getSeconds()).padStart(2, "0");
+          value = hh === "00" && mm === "00" && ss === "00"
+            ? `${y}-${m}-${d}`
+            : `${y}-${m}-${d} ${hh}:${mm}:${ss}`;
+        } else if (cell.t === "n" && typeof cell.v === "number") {
+          if (cell.v >= 36526 && cell.v <= 73050 && this.isDateNumberFormat(cell.z)) {
+            value = this.formatSerialToIso(cell.v, XLSX.SSF);
+          } else if (typeof cell.w === "string" && /^0\d+$/.test(cell.w.trim())) {
+            // Preserve leading-zero numeric IDs (e.g., kode posko / no laporan)
+            value = cell.w.trim();
+          } else if (typeof cell.w === "string" && this.isDateNumberFormat(cell.z) && cell.v < 1) {
+            value = cell.w.trim();
+          } else {
+            value = String(cell.v);
+          }
+        } else {
+          value = String(cell.w ?? cell.v ?? "");
+        }
+
+        if (value.trim() !== "") hasContent = true;
+        row.push(value);
+      }
+
+      if (hasContent) {
+        rows.push(row);
+      }
+    }
+
+    return rows;
+  }
+
+  /**
+   * Primary fetch strategy: download the entire workbook once via /export?format=xlsx.
+   * Advantages:
+   * - 1 atomic HTTP request (consistent snapshot across WO/PO/PETUGAS/ULP/POSKO/REGU)
+   * - Exact sheet names (eliminates gviz's silent fallback to sheet 0 for missing tabs)
+   * - No gviz mixed-type column dropping
+   * - Unambiguous date extraction (eliminates DD/MM vs MM/DD flip-flops)
+   */
+  private static async fetchWorkbookViaXlsx(bypassCache: boolean): Promise<Partial<Record<SheetKey, any[][]>> | null> {
+    if (!bypassCache && Date.now() < this.xlsxDisabledUntil) {
+      return null;
+    }
+
+    const cacheBust = bypassCache ? `&_t=${Date.now()}` : "";
+    const url = `https://docs.google.com/spreadsheets/d/${this.SPREADSHEET_ID}/export?format=xlsx${cacheBust}`;
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 30_000);
+
+    try {
+      const response = await fetch(url, {
+        cache: "no-store",
+        signal: controller.signal,
+        redirect: "follow",
+      });
+      clearTimeout(timeoutId);
+
+      if (!response.ok) {
+        // Avoid stalling every 30s background poll on non-retryable responses (e.g. 401/403/404)
+        if (!RETRYABLE_STATUS_CODES.has(response.status)) {
+          this.xlsxDisabledUntil = Date.now() + 5 * 60_000;
+        }
+        return null;
+      }
+
+      const contentType = (response.headers.get("content-type") || "").toLowerCase();
+      if (contentType.includes("text/html")) {
+        this.xlsxDisabledUntil = Date.now() + 5 * 60_000;
+        return null;
+      }
+
+      const buffer = await response.arrayBuffer();
+      if (!buffer || buffer.byteLength < 100) {
+        return null;
+      }
+
+      // Check ZIP magic bytes ("PK") — XLSX files are ZIP archives
+      const magic = new Uint8Array(buffer, 0, 2);
+      if (magic[0] !== 0x50 || magic[1] !== 0x4b) {
+        this.xlsxDisabledUntil = Date.now() + 5 * 60_000;
+        return null;
+      }
+
+      const XLSX = await import("xlsx");
+      const workbook = XLSX.read(buffer, {
+        type: "array",
+        cellStyles: false,
+        cellFormula: false,
+        cellNF: true,
+        cellText: true,
+        cellDates: false,
+      });
+
+      if (!workbook || !Array.isArray(workbook.SheetNames) || workbook.SheetNames.length === 0) {
+        return null;
+      }
+
+      const availableMap = new Map<string, string>();
+      for (const name of workbook.SheetNames) {
+        availableMap.set(this.normalizeSheetTitle(name), name);
+      }
+
+      const result: Partial<Record<SheetKey, any[][]>> = {};
+      for (const config of SHEET_CONFIGS) {
+        // Exact match first, then alias match
+        let matchedName = workbook.SheetNames.find(
+          (n) => n.trim().toUpperCase() === config.sheetName.toUpperCase()
+        );
+        if (!matchedName) {
+          for (const alias of config.aliases) {
+            const found = availableMap.get(this.normalizeSheetTitle(alias));
+            if (found) {
+              matchedName = found;
+              break;
+            }
+          }
+        }
+
+        if (matchedName && workbook.Sheets[matchedName]) {
+          result[config.key] = this.extractWorksheetRows(workbook.Sheets[matchedName], XLSX);
+        } else if (!config.required) {
+          // Confirmed absent in workbook — safe empty array (do NOT keep stale wrong-sheet data)
+          result[config.key] = [];
+        }
+      }
+
+      // Sanity check: at least one core sheet (WO or PO) must be present and non-empty
+      const hasCoreData =
+        this.hasMeaningfulRows(result.WO) ||
+        this.hasMeaningfulRows(result.PO);
+
+      if (!hasCoreData) {
+        return null;
+      }
+
+      // Re-enable XLSX if it succeeded
+      this.xlsxDisabledUntil = 0;
+      return result;
+    } catch {
+      clearTimeout(timeoutId);
+      // Likely CORS blocked or transient network abort; back off briefly before retrying XLSX
+      this.xlsxDisabledUntil = Date.now() + 2 * 60_000;
+      return null;
+    }
+  }
+
+  /**
+   * Fetch a single sheet via Google Visualization CSV with retry + exponential backoff.
+   * Returns `null` on failure (distinct from `[]` for legitimately empty sheet).
+   */
+  private static async fetchSheetCsvWithRetry(
+    sheetName: string | null,
+    bypassCache: boolean,
+    maxAttempts = 3
+  ): Promise<{ rows: any[][]; signature: string } | null> {
+    const queryBase = sheetName
+      ? `tqx=out:csv&headers=0&sheet=${encodeURIComponent(sheetName)}`
+      : `tqx=out:csv&headers=0`;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const cacheBust = bypassCache || attempt > 1 ? `&_t=${Date.now()}_${attempt}` : "";
+      const url = `https://docs.google.com/spreadsheets/d/${this.SPREADSHEET_ID}/gviz/tq?${queryBase}${cacheBust}`;
+
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), attempt === 1 ? 20_000 : 28_000);
+
+      try {
+        const response = await fetch(url, {
+          cache: "no-store",
+          signal: controller.signal,
+          headers: {
+            Accept: "text/csv,text/plain;q=0.9,*/*;q=0.8",
+          },
+        });
+        clearTimeout(timeoutId);
+
+        if (!response.ok) {
+          if (RETRYABLE_STATUS_CODES.has(response.status) && attempt < maxAttempts) {
+            const backoff = 450 * Math.pow(2, attempt - 1) + Math.floor(Math.random() * 250);
+            await this.sleep(backoff);
+            continue;
+          }
+          return null;
+        }
+
+        const csvText = await response.text();
+        if (this.isValidHtmlOrErrorResponse(csvText)) {
+          if (attempt < maxAttempts) {
+            const backoff = 500 * Math.pow(2, attempt - 1) + Math.floor(Math.random() * 250);
+            await this.sleep(backoff);
+            continue;
+          }
+          return null;
+        }
+
+        const rows = await this.parseCsvText(csvText);
+        const signature = this.computeRowsSignature(rows);
+        return { rows, signature };
+      } catch {
+        clearTimeout(timeoutId);
+        if (attempt < maxAttempts) {
+          const backoff = 450 * Math.pow(2, attempt - 1) + Math.floor(Math.random() * 250);
+          await this.sleep(backoff);
+          continue;
+        }
+      }
+    }
+
+    return null;
+  }
+
+  private static async runWithConcurrency<T, R>(
+    items: T[],
+    limit: number,
+    workerFn: (item: T) => Promise<R>
+  ): Promise<R[]> {
+    const results: R[] = new Array(items.length);
+    let cursor = 0;
+
+    const runWorker = async () => {
+      while (cursor < items.length) {
+        const idx = cursor++;
+        results[idx] = await workerFn(items[idx]);
+      }
+    };
+
+    const workers = Array.from({ length: Math.min(limit, items.length) }, () => runWorker());
+    await Promise.all(workers);
+    return results;
+  }
+
+  private static looksLikeWoOrPoSheet(rows: any[][]): boolean {
+    if (!rows || rows.length === 0) return false;
+    const { colIndices } = this.findHeaderAndCols(rows, ["no laporan", "no tugas", "apkt status", "rpt", "rct"]);
+    const matchedCount = colIndices.filter((i) => i !== -1).length;
+    return matchedCount >= 2;
+  }
+
+  private static async fetchSheetsViaCsvFallback(
+    configsToFetch: SheetConfig[],
+    bypassCache: boolean
+  ): Promise<{ fetched: Partial<Record<SheetKey, { rows: any[][]; signature: string }>>; failedKeys: SheetKey[] }> {
+    const fetched: Partial<Record<SheetKey, { rows: any[][]; signature: string }>> = {};
+    const failedKeys: SheetKey[] = [];
+
+    // Only fetch default first tab signature when we actually need to validate an optional sheet
+    // (avoids downloading the largest tab twice on routine 30s WO/PO refreshes)
+    const needsOptionalCheck = configsToFetch.some((c) => !c.required);
+    const defaultTab = needsOptionalCheck ? await this.fetchSheetCsvWithRetry(null, bypassCache, 2) : null;
+    const defaultTabSignature = defaultTab?.signature || "";
+
+    // Fetch required sheets first (WO, PO, PETUGAS, ULP, POSKO), then optional sheets, max 3 concurrent
+    const ordered = [...configsToFetch].sort((a, b) => Number(b.required) - Number(a.required));
+
+    await this.runWithConcurrency(ordered, 3, async (cfg) => {
+      let result = await this.fetchSheetCsvWithRetry(cfg.sheetName, bypassCache, cfg.required ? 3 : 2);
+
+      // If missing or silently fell back to tab 0 for an optional sheet, verify against known tab signatures
+      if (result && !cfg.required) {
+        const knownWoSig = fetched.WO?.signature || this.sheetCache.get("WO")?.signature || "";
+        const knownPoSig = fetched.PO?.signature || this.sheetCache.get("PO")?.signature || "";
+        const matchesDefault = Boolean(defaultTabSignature && result.signature === defaultTabSignature);
+        const matchesCoreWo = Boolean(knownWoSig && result.signature === knownWoSig);
+        const matchesCorePo = Boolean(knownPoSig && result.signature === knownPoSig);
+        const looksWrong =
+          (cfg.key === "REGU" || cfg.key === "ANOMALI" || cfg.key === "CCTV_DATA") &&
+          this.looksLikeWoOrPoSheet(result.rows);
+
+        if (matchesDefault || matchesCoreWo || matchesCorePo || looksWrong) {
+          // Optional sheet likely does not exist (gviz returned tab 0 instead)
+          result = { rows: [], signature: "absent" };
+        }
+      }
+
+      if (!result) {
+        // For core sheets whose name might match tab 0, allow fallback if required and matches default tab header
+        failedKeys.push(cfg.key);
+        return;
+      }
+
+      if (cfg.required && result.rows.length === 0) {
+        failedKeys.push(cfg.key);
+        return;
+      }
+
+      fetched[cfg.key] = result;
+    });
+
+    return { fetched, failedKeys };
+  }
+
+  private static async acquireAllSheets(bypassCache: boolean, generation: number): Promise<FetchBatchResult> {
+    await this.hydrateFromIndexedDb();
+    const now = Date.now();
+    const toPersist: Array<{ key: SheetKey; rows: any[][]; fetchedAt: number }> = [];
+    const staleSheets: string[] = [];
+    let anyNetworkSucceeded = false;
+
+    // 1. Try single-request XLSX workbook first (atomic, exact tab names, no gviz mixed-type loss)
+    const xlsxResult = await this.fetchWorkbookViaXlsx(bypassCache);
+    if (xlsxResult) {
+      anyNetworkSucceeded = true;
+      for (const cfg of SHEET_CONFIGS) {
+        const incoming = xlsxResult[cfg.key];
+        if (incoming !== undefined && (this.isValidCachedRowsForSheet(cfg.key, incoming) || !cfg.required)) {
+          const sig = this.computeRowsSignature(incoming);
+          if (generation === this.fetchGeneration) {
+            this.sheetCache.set(cfg.key, { rows: incoming, fetchedAt: now, signature: sig });
+            if (cfg.key === "PETUGAS" && incoming.length > 1) {
+              this.petugasCache = { rows: incoming, fetchedAt: now };
+            }
+            if (cfg.key === "ULP" && incoming.length > 1) {
+              this.ulpCache = { rows: incoming, fetchedAt: now };
+            }
+          }
+          if (this.hasMeaningfulRows(incoming)) {
+            toPersist.push({ key: cfg.key, rows: incoming, fetchedAt: now });
+          }
+        } else {
+          // Required sheet missing/empty in workbook — keep last known good if available
+          if (this.sheetCache.has(cfg.key)) {
+            staleSheets.push(cfg.key);
+          }
+        }
+      }
+    } else {
+      // 2. Fallback: resilient per-sheet GViz CSV with concurrency limit, retry & wrong-sheet detection
+      const configsToFetch = SHEET_CONFIGS.filter((cfg) => {
+        if (bypassCache) return true;
+        const cached = this.sheetCache.get(cfg.key);
+        if (!cached || !this.isValidCachedRowsForSheet(cfg.key, cached.rows)) {
+          // Allow optional absent sheets to stay cached briefly
+          if (!cfg.required && cached && cached.signature === "absent" && now - cached.fetchedAt < cfg.cacheTtlMs) {
+            return false;
+          }
+          return true;
+        }
+        return now - cached.fetchedAt >= cfg.cacheTtlMs;
+      });
+
+      const { fetched, failedKeys } = await this.fetchSheetsViaCsvFallback(configsToFetch, bypassCache);
+      const failedSet = new Set(failedKeys);
+
+      for (const cfg of configsToFetch) {
+        const item = fetched[cfg.key];
+        if (item && !failedSet.has(cfg.key)) {
+          anyNetworkSucceeded = true;
+          if (generation === this.fetchGeneration) {
+            this.sheetCache.set(cfg.key, { rows: item.rows, fetchedAt: now, signature: item.signature });
+            if (cfg.key === "PETUGAS" && item.rows.length > 1) {
+              this.petugasCache = { rows: item.rows, fetchedAt: now };
+            }
+            if (cfg.key === "ULP" && item.rows.length > 1) {
+              this.ulpCache = { rows: item.rows, fetchedAt: now };
+            }
+          }
+          if (this.hasMeaningfulRows(item.rows)) {
+            toPersist.push({ key: cfg.key, rows: item.rows, fetchedAt: now });
+          }
+        } else {
+          // Preserve last known good data on failure — never poison caches with []
+          if (cfg.required) {
+            staleSheets.push(cfg.key);
+          }
+        }
+      }
+    }
+
+    if (generation === this.fetchGeneration && toPersist.length > 0) {
+      this.persistUpdatedSheets(toPersist);
+    }
+
+    const getRows = (key: SheetKey): any[][] => this.sheetCache.get(key)?.rows || [];
+    const data: RawSheetsSnapshot = {
+      woRows: getRows("WO"),
+      poRows: getRows("PO"),
+      petugasRows: getRows("PETUGAS"),
+      ulpRows: getRows("ULP"),
+      poskoRows: getRows("POSKO"),
+      ratingRows: getRows("RATING"),
+      cctvDataRows: getRows("CCTV_DATA"),
+      reguRows: getRows("REGU"),
+      anomaliRows: getRows("ANOMALI"),
+    };
+
+    const hasAnyCore = this.hasMeaningfulRows(data.woRows) || this.hasMeaningfulRows(data.poRows);
+    if (!hasAnyCore && !anyNetworkSucceeded) {
+      throw new Error(
+        "Gagal membaca Google Sheets (koneksi terputus, timeout, atau spreadsheet belum dipublikasikan/dibagikan)."
+      );
+    }
+
+    const syncWarning = staleSheets.length > 0
+      ? `Sebagian sheet gagal diperbarui (${staleSheets.join(", ")}). Menampilkan data tersimpan terakhir.`
+      : undefined;
+
+    return { data, staleSheets, syncWarning };
   }
 
   private static cleanName(name: any): string {
@@ -100,57 +734,112 @@ export class GoogleSheetsService {
     return String(str || "").toUpperCase().replace(/[^A-Z0-9]/g, "").trim();
   }
 
+  private static parseNumericValue(value: any): number | null {
+    if (value === null || value === undefined) return null;
+    if (typeof value === "number") return isNaN(value) ? null : value;
+
+    let s = String(value).replace(/\u00a0/g, " ").trim();
+    if (!s || s === "-" || s.toLowerCase() === "null") return null;
+
+    // Remove trailing units like "menit", "mnt", "min"
+    s = s.replace(/\s*(menit|mnt|min|m)$/i, "").replace(/\s+/g, "");
+    if (!s) return null;
+
+    const hasComma = s.includes(",");
+    const hasDot = s.includes(".");
+
+    if (hasComma && hasDot) {
+      // Whichever separator appears last is the decimal separator
+      if (s.lastIndexOf(",") > s.lastIndexOf(".")) {
+        s = s.replace(/\./g, "").replace(",", ".");
+      } else {
+        s = s.replace(/,/g, "");
+      }
+    } else if (hasComma) {
+      // Single comma with Indonesian decimal format (e.g., "30,5" or "12,34")
+      const commaCount = (s.match(/,/g) || []).length;
+      if (commaCount === 1) {
+        s = s.replace(",", ".");
+      } else {
+        s = s.replace(/,/g, "");
+      }
+    }
+
+    const num = parseFloat(s);
+    return isNaN(num) || !isFinite(num) ? null : num;
+  }
+
+  private static isSaneYear(year: number): boolean {
+    const maxYear = new Date().getFullYear() + 2;
+    return year >= 2000 && year <= maxYear;
+  }
+
   private static parseSheetDate(dateStr: string): Date | null {
     if (!dateStr) return null;
-    
-    let cleanStr = String(dateStr).trim();
-    
-    // 0. Handle Excel/Google Sheets serial dates (e.g., 46125.6963 or 46125,6963)
-    const normalizedSerial = cleanStr.replace(',', '.');
+
+    let cleanStr = String(dateStr).replace(/^\uFEFF/, "").trim();
+    if (!cleanStr || cleanStr === "-") return null;
+
+    // 0. Handle Excel/Google Sheets serial dates strictly in 2000–2100 range (36526..73050)
+    const normalizedSerial = cleanStr.replace(",", ".");
     if (/^\d{5}(\.\d+)?$/.test(normalizedSerial)) {
       const serial = parseFloat(normalizedSerial);
-      const totalSeconds = Math.round((serial - 25569) * 86400);
-      const dUtc = new Date(totalSeconds * 1000);
-      return new Date(
-        dUtc.getUTCFullYear(),
-        dUtc.getUTCMonth(),
-        dUtc.getUTCDate(),
-        dUtc.getUTCHours(),
-        dUtc.getUTCMinutes(),
-        dUtc.getUTCSeconds()
-      );
+      if (serial >= 36526 && serial <= 73050) {
+        const totalSeconds = Math.round((serial - 25569) * 86400);
+        const dUtc = new Date(totalSeconds * 1000);
+        return new Date(
+          dUtc.getUTCFullYear(),
+          dUtc.getUTCMonth(),
+          dUtc.getUTCDate(),
+          dUtc.getUTCHours(),
+          dUtc.getUTCMinutes(),
+          dUtc.getUTCSeconds()
+        );
+      }
+      return null;
     }
-    
+
     // 1. Handle Google Sheets JSON date format: Date(2026,3,11,14,30,0)
-    if (cleanStr.startsWith('Date(')) {
+    if (cleanStr.startsWith("Date(")) {
       const matches = cleanStr.match(/\d+/g);
       if (matches && matches.length >= 3) {
+        const y = parseInt(matches[0], 10);
+        if (!this.isSaneYear(y)) return null;
         return new Date(
-          parseInt(matches[0]), 
-          parseInt(matches[1]), 
-          parseInt(matches[2]),
-          matches[3] ? parseInt(matches[3]) : 0,
-          matches[4] ? parseInt(matches[4]) : 0,
-          matches[5] ? parseInt(matches[5]) : 0
+          y,
+          parseInt(matches[1], 10),
+          parseInt(matches[2], 10),
+          matches[3] ? parseInt(matches[3], 10) : 0,
+          matches[4] ? parseInt(matches[4], 10) : 0,
+          matches[5] ? parseInt(matches[5], 10) : 0
         );
       }
     }
 
-    // 2. Remove leading day names and clean separators
-    cleanStr = cleanStr.replace(/^[a-z]{3,}[,\s]*/i, "")
-      .replace(/[,\(\)\\]/g, " ")
+    // 1b. Handle ISO-8601 strings (e.g., 2026-04-03T14:30:00.000Z or 2026-04-03T14:30:00+07:00)
+    if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(cleanStr)) {
+      const isoDate = new Date(cleanStr);
+      if (!isNaN(isoDate.getTime()) && this.isSaneYear(isoDate.getFullYear())) {
+        return isoDate;
+      }
+    }
+
+    // 2. Remove ONLY actual leading day names (never strip month names like "April", "Mar", "Mei")
+    cleanStr = cleanStr
+      .replace(DAY_NAME_REGEX, "")
+      .replace(/[,()\\]/g, " ")
       .replace(/\s+/g, " ")
       .trim();
-    
+
     if (!cleanStr) return null;
 
     // 3. Try to isolate time (e.g., "19:44:56", "10:00 PM", "10.00.00")
     let timePart: string | undefined;
-    
-    // Check for time at the end (preceded by space or specifically formatted with colons)
-    const timeMatch = cleanStr.match(/\s+(\d{1,2}[:.]\d{1,2}([:.]\d{1,2})?(\s*?([AaPp][Mm]))?)(\s*[a-zA-Z]{2,})?$/i) || 
-                      cleanStr.match(/(\d{1,2}[:]\d{1,2}([:.]\d{1,2})?(\s*?([AaPp][Mm]))?)(\s*[a-zA-Z]{2,})?$/i);
-    
+
+    const timeMatch =
+      cleanStr.match(/\s+(\d{1,2}[:.]\d{1,2}(?:[:.]\d{1,2})?(?:\s*(?:[AaPp][Mm]))?)(?:\s*[a-zA-Z]{2,})?$/) ||
+      cleanStr.match(/(\d{1,2}:\d{1,2}(?:[:.]\d{1,2})?(?:\s*(?:[AaPp][Mm]))?)(?:\s*[a-zA-Z]{2,})?$/);
+
     if (timeMatch) {
       const fullMatch = timeMatch[0];
       timePart = timeMatch[1];
@@ -160,22 +849,22 @@ export class GoogleSheetsService {
     }
 
     // 4. Extract numeric / month parts from the remaining date string
-    const dateParts = cleanStr.split(/[-/ .]+/).filter(p => p.length > 0);
-    
+    const dateParts = cleanStr.split(/[-/. ]+/).filter((p) => p.length > 0);
+
     let d = 1, m = 1, y = 1970;
     const months: Record<string, number> = {
-      'jan': 0, 'januari': 0, 'january': 0, '01': 0,
-      'feb': 1, 'februari': 1, 'february': 1, '02': 1,
-      'mar': 2, 'maret': 2, 'march': 2, 'mrt': 2, '03': 2,
-      'apr': 3, 'april': 3, '04': 3,
-      'mei': 4, 'may': 4, '05': 4,
-      'jun': 5, 'juni': 5, 'june': 5, '06': 5,
-      'jul': 6, 'juli': 6, 'july': 6, '07': 6,
-      'agu': 7, 'agustus': 7, 'aug': 7, 'august': 7, 'agt': 7, '08': 7, 'agh': 7,
-      'sep': 8, 'september': 8, '09': 8,
-      'okt': 9, 'oktober': 9, 'oct': 9, 'october': 9, '10': 9,
-      'nov': 10, 'november': 10, '11': 10,
-      'des': 11, 'desember': 11, 'dec': 11, 'december': 11, '12': 11
+      jan: 0, januari: 0, january: 0, "01": 0,
+      feb: 1, februari: 1, february: 1, "02": 1,
+      mar: 2, maret: 2, march: 2, mrt: 2, "03": 2,
+      apr: 3, april: 3, "04": 3,
+      mei: 4, may: 4, "05": 4,
+      jun: 5, juni: 5, june: 5, "06": 5,
+      jul: 6, juli: 6, july: 6, "07": 6,
+      agu: 7, agustus: 7, aug: 7, august: 7, agt: 7, "08": 7, agh: 7,
+      sep: 8, sept: 8, september: 8, "09": 8,
+      okt: 9, oktober: 9, oct: 9, october: 9, "10": 9,
+      nov: 10, november: 10, "11": 10,
+      des: 11, desember: 11, dec: 11, december: 11, "12": 11,
     };
 
     if (dateParts.length >= 3) {
@@ -184,29 +873,49 @@ export class GoogleSheetsService {
       const p3 = dateParts[2].toLowerCase();
 
       // Case 1: YYYY MM DD
-      if (p1.length === 4 && !isNaN(parseInt(p1))) {
-        y = parseInt(p1);
-        if (months[p2] !== undefined) { m = months[p2] + 1; d = parseInt(p3); }
-        else { m = parseInt(p2); d = parseInt(p3); }
-      } 
+      if (p1.length === 4 && /^\d{4}$/.test(p1)) {
+        y = parseInt(p1, 10);
+        if (months[p2] !== undefined) {
+          m = months[p2] + 1;
+          d = parseInt(p3, 10);
+        } else {
+          m = parseInt(p2, 10);
+          d = parseInt(p3, 10);
+        }
+      }
       // Case 2: DD MM YYYY or MM DD YYYY
       else {
-        y = parseInt(p3);
-        if (p3.length === 2) y = (y > 70 ? 1900 : 2000) + y;
-        
-        if (months[p1] !== undefined) { m = months[p1] + 1; d = parseInt(p2); }
-        else if (months[p2] !== undefined) { m = months[p2] + 1; d = parseInt(p1); }
-        else { d = parseInt(p1); m = parseInt(p2); }
+        y = parseInt(p3, 10);
+        if (p3.length === 2 && /^\d{2}$/.test(p3)) {
+          y = (y > 70 ? 1900 : 2000) + y;
+        }
+
+        if (months[p1] !== undefined) {
+          m = months[p1] + 1;
+          d = parseInt(p2, 10);
+        } else if (months[p2] !== undefined) {
+          m = months[p2] + 1;
+          d = parseInt(p1, 10);
+        } else {
+          d = parseInt(p1, 10);
+          m = parseInt(p2, 10);
+        }
       }
 
       // Hybrid swap if month > 12
-      if (m > 12 && d <= 12) { const tmp = m; m = d; d = tmp; }
+      if (m > 12 && d <= 12) {
+        const tmp = m;
+        m = d;
+        d = tmp;
+      }
+
+      if (!this.isSaneYear(y)) return null;
 
       let hh = 0, mm = 0, ss = 0;
       if (timePart) {
         const isPM = /pm/i.test(timePart);
         const isAM = /am/i.test(timePart);
-        const tParts = timePart.replace(/[apm\s]/ig, "").split(/[:.]+/).filter(x => x.length > 0);
+        const tParts = timePart.replace(/[apm\s]/ig, "").split(/[:.]+/).filter((x) => x.length > 0);
         if (tParts.length >= 2) {
           hh = parseInt(tParts[0], 10);
           mm = parseInt(tParts[1], 10);
@@ -215,25 +924,30 @@ export class GoogleSheetsService {
           if (hh === 12 && isAM) hh = 0;
         }
       } else if (dateParts.length >= 5) {
-        // Handle case where time was part of date splitting: DD MM YYYY HH MM SS
-        const ph = parseInt(dateParts[3]);
-        const pm = parseInt(dateParts[4]);
-        const ps = dateParts[5] ? parseInt(dateParts[5]) : 0;
-        if (!isNaN(ph) && !isNaN(pm) && ph < 24 && pm < 60) {
-          hh = ph; mm = pm; ss = ps;
+        const ph = parseInt(dateParts[3], 10);
+        const pm = parseInt(dateParts[4], 10);
+        const ps = dateParts[5] ? parseInt(dateParts[5], 10) : 0;
+        if (!isNaN(ph) && !isNaN(pm) && ph >= 0 && ph < 24 && pm >= 0 && pm < 60) {
+          hh = ph;
+          mm = pm;
+          ss = ps;
         }
       }
 
       if (!isNaN(d) && !isNaN(m) && !isNaN(y) && m > 0 && m <= 12 && d > 0 && d <= 31) {
         const date = new Date(y, m - 1, d, hh, mm, ss);
-        if (!isNaN(date.getTime())) return date;
+        if (!isNaN(date.getTime()) && date.getMonth() === m - 1 && date.getDate() === d) {
+          return date;
+        }
       }
     }
 
-    // Default JS Date parsing for everything else
+    // Default JS Date parsing fallback (strictly guarded by sane year range)
     const dObj = new Date(dateStr);
-    if (!isNaN(dObj.getTime())) return dObj;
-    
+    if (!isNaN(dObj.getTime()) && this.isSaneYear(dObj.getFullYear())) {
+      return dObj;
+    }
+
     return null;
   }
 
@@ -242,7 +956,7 @@ export class GoogleSheetsService {
     let count = 0;
     for (let i = headerIdx + 1; i < rows.length; i++) {
       const row = rows[i];
-      if (row && row.some(cell => cell !== undefined && String(cell).trim() !== "")) {
+      if (Array.isArray(row) && row.some((cell) => cell !== undefined && String(cell).trim() !== "")) {
         count++;
       }
     }
@@ -252,12 +966,11 @@ export class GoogleSheetsService {
   private static findLatestDateDynamic(rows: any[][], headerIdx: number, preferredColIdx: number): string {
     if (!rows || rows.length <= headerIdx + 1) return "-";
     let latest: Date | null = null;
-    
-    // 1. Try preferred index first
+
     if (preferredColIdx !== -1) {
       for (let i = headerIdx + 1; i < rows.length; i++) {
         const row = rows[i];
-        if (!row || row.length <= preferredColIdx) continue;
+        if (!Array.isArray(row) || row.length <= preferredColIdx) continue;
         const val = String(row[preferredColIdx] || "").trim();
         if (!val) continue;
         const parsed = this.parseSheetDate(val);
@@ -268,12 +981,11 @@ export class GoogleSheetsService {
         }
       }
     }
-    
-    // 2. Fallback: if we didn't find any date, scan all cells of the sheet!
+
     if (!latest) {
       for (let i = headerIdx + 1; i < rows.length; i++) {
         const row = rows[i];
-        if (!row) continue;
+        if (!Array.isArray(row)) continue;
         for (let j = 0; j < row.length; j++) {
           const val = String(row[j] || "").trim();
           if (!val || val.length > 30 || val.length < 5) continue;
@@ -286,10 +998,10 @@ export class GoogleSheetsService {
         }
       }
     }
-    
+
     if (latest) {
-      const d = latest.getDate().toString().padStart(2, '0');
-      const m = (latest.getMonth() + 1).toString().padStart(2, '0');
+      const d = latest.getDate().toString().padStart(2, "0");
+      const m = (latest.getMonth() + 1).toString().padStart(2, "0");
       const y = latest.getFullYear();
       return `${d}/${m}/${y}`;
     }
@@ -299,10 +1011,10 @@ export class GoogleSheetsService {
   private static findLatestDateDynamicFromFiltered(rows: any[][], colIdx: number): string {
     if (!rows || rows.length === 0 || colIdx === -1) return "-";
     let latest: Date | null = null;
-    
+
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i];
-      if (!row || row.length <= colIdx) continue;
+      if (!Array.isArray(row) || row.length <= colIdx) continue;
       const val = String(row[colIdx] || "").trim();
       if (!val) continue;
       const parsed = this.parseSheetDate(val);
@@ -312,14 +1024,126 @@ export class GoogleSheetsService {
         }
       }
     }
-    
+
     if (latest) {
-      const d = latest.getDate().toString().padStart(2, '0');
-      const m = (latest.getMonth() + 1).toString().padStart(2, '0');
+      const d = latest.getDate().toString().padStart(2, "0");
+      const m = (latest.getMonth() + 1).toString().padStart(2, "0");
       const y = latest.getFullYear();
       return `${d}/${m}/${y}`;
     }
     return "-";
+  }
+
+  private static matchHeaderColumn(row: string[], target: string): number {
+    const t = target.toLowerCase().trim();
+    // 1. Exact match always wins
+    const exactIdx = row.indexOf(t);
+    if (exactIdx !== -1) return exactIdx;
+
+    if (t === "nama petugas" || t === "name") {
+      let idx = row.findIndex((h) => h.includes("nama") && h.includes("petugas"));
+      if (idx !== -1) return idx;
+      idx = row.findIndex((h) => h === "petugas" || h === "nama petugas" || h === "name" || h === "nama");
+      if (idx !== -1) return idx;
+      return row.findIndex(
+        (h) => h.includes("nama") && !h.includes("regu") && !h.includes("pelapor") && !h.includes("ulp") && !h.includes("posko") && !h.includes("unit")
+      );
+    }
+    if (t === "cctv") {
+      return row.findIndex((h) => h === "cctv" || h.includes("cctv"));
+    }
+    if (t === "ulp id" || t === "ulpid") {
+      return row.findIndex((h) => h === "ulpid" || h === "ulp_id" || h === "ulp id");
+    }
+    if (t === "ulp") {
+      let idx = row.findIndex((h) => h === "ulp" || h === "nama ulp" || h === "unit");
+      if (idx !== -1) return idx;
+      idx = row.findIndex((h) => h.includes("ulp") && !h.includes("id"));
+      if (idx !== -1) return idx;
+      return row.findIndex((h) => h === "posko" || (h.includes("posko") && !h.includes("id")));
+    }
+    if (t === "kantor") {
+      return row.findIndex((h) => h === "kantor" || h.includes("kantor"));
+    }
+    if (t === "unit") {
+      return row.findIndex((h) => h === "unit" || (h.includes("unit") && !h.includes("id")));
+    }
+    if (t === "tgl lapor") {
+      return row.findIndex((h) => h === "tgl lapor" || h.includes("tgl lapor") || h.includes("tanggal lapor"));
+    }
+    if (t === "tgl lap") {
+      return row.findIndex((h) => h === "tgl lap" || h.includes("tgl lap"));
+    }
+    if (t === "tgl") {
+      let idx = row.findIndex((h) => h === "tgl" || h === "tanggal" || h === "date");
+      if (idx !== -1) return idx;
+      idx = row.findIndex((h) => h.includes("tgl lap") || h.includes("tanggal lap"));
+      if (idx !== -1) return idx;
+      return row.findIndex((h) => h.includes("tanggal") || h.includes("date") || h.includes("tgl"));
+    }
+    if (t === "tanggal") {
+      let idx = row.findIndex((h) => h === "tanggal" || h === "tgl" || h === "date");
+      if (idx !== -1) return idx;
+      return row.findIndex((h) => h.includes("tanggal") || h.includes("date") || h.includes("tgl"));
+    }
+    if (t === "no laporan" || t === "no tugas") {
+      return row.findIndex(
+        (h) =>
+          (h.includes("no") && (h.includes("lap") || h.includes("tug"))) ||
+          h === "id" ||
+          h.includes("laporan id") ||
+          h.includes("id laporan") ||
+          h.includes("task id") ||
+          h.includes("id tugas")
+      );
+    }
+    if (t === "apkt status" || t === "status apkt") {
+      return row.findIndex((h) => h.includes("status") && h.includes("apkt"));
+    }
+    if (t === "nama regu") {
+      return row.findIndex((h) => h === "nama regu" || h === "regu" || h.includes("regu") || h.includes("team"));
+    }
+    if (t === "rating") {
+      return row.findIndex((h) => h === "rating" || h.includes("bintang") || h.includes("skor") || h.startsWith("star"));
+    }
+    if (t === "check in petugas") {
+      return row.findIndex((h) => h.includes("check in") && h.includes("petugas"));
+    }
+    if (t === "tgl penugasan regu") {
+      return row.findIndex((h) => h === "tgl penugasan regu" || (h.includes("tgl") && (h.includes("penugasan") || h.includes("assign"))));
+    }
+    if (t === "tgl dalam perjalanan") {
+      return row.findIndex((h) => h === "tgl dalam perjalanan" || (h.includes("tgl") && h.includes("perjalanan")));
+    }
+    if (t === "tgl nyala") {
+      return row.findIndex((h) => h === "tgl nyala" || (h.includes("tgl") && h.includes("nyala")));
+    }
+    if (t === "check out petugas") {
+      return row.findIndex((h) => h.includes("check out") && h.includes("petugas"));
+    }
+    if (t === "tgl pengerjaan") {
+      return row.findIndex((h) => h.includes("tgl") && h.includes("pengerjaan"));
+    }
+    if (t === "tgl selesai") {
+      return row.findIndex((h) => h.includes("tgl") && h.includes("selesai"));
+    }
+    if (t === "sumber laporan" || t === "sumber lapor") {
+      return row.findIndex((h) => h.includes("sumber") && (h.includes("lapor") || h.includes("src")));
+    }
+    if (t === "rpt") {
+      return row.findIndex((h) => h === "rpt" || h.includes("rpt"));
+    }
+    if (t === "rct") {
+      return row.findIndex((h) => h === "rct" || h.includes("rct"));
+    }
+    if (t === "poskoid" || t === "posko_id") {
+      return row.findIndex((h) => h === "poskoid" || h === "posko_id" || h === "posko id");
+    }
+    if (t === "posko") {
+      return row.findIndex((h) => h === "posko" || (h.includes("posko") && !h.includes("id")));
+    }
+
+    return -1;
   }
 
   private static findHeaderAndCols(rows: any[][], targets: string[]) {
@@ -328,122 +1152,93 @@ export class GoogleSheetsService {
     let bestIndices = targets.map(() => -1);
     let maxMatches = 0;
 
-    for (let r = 0; r < Math.min(rows.length, 50); r++) {
-      const row = rows[r].map((h: any) => String(h || "").trim().toLowerCase());
-      const indices = targets.map(target => {
-        const t = target.toLowerCase();
-        let idx = row.indexOf(t);
-        if (idx !== -1) return idx;
-        
-        if (t === "nama petugas" || t === "name") {
-          idx = row.findIndex(h => (h.includes("nama") && h.includes("petugas")) || h === "petugas" || h === "name" || h === "nama");
-        } else if (t === "cctv") {
-          idx = row.findIndex(h => h === "cctv" || h.includes("cctv"));
-        } else if (t === "ulp") {
-          idx = row.findIndex(h => h === "ulp" || h.includes("ulp") || h === "unit" || h === "posko" || h.includes("posko"));
-        } else if (t === "tgl lapor") {
-          idx = row.findIndex(h => h === "tgl lapor" || h.includes("tgl lapor"));
-        } else if (t === "tgl lap") {
-          idx = row.findIndex(h => h === "tgl lap" || h.includes("tgl lap"));
-        } else if (t === "tgl") {
-          idx = row.findIndex(h => h === "tgl" || h === "tanggal" || h.includes("tanggal") || h.includes("date") || h.includes("tgl"));
-          if (idx === -1) idx = row.indexOf("tgl");
-        } else if (t === "tanggal") {
-          idx = row.findIndex(h => h === "tanggal" || h.includes("tanggal") || h.includes("date") || h.includes("tgl"));
-        } else if (t === "no laporan" || t === "no tugas") {
-          idx = row.findIndex(h => (h.includes("no") && (h.includes("lap") || h.includes("tug"))) || h === "id" || h.includes("laporan id") || h.includes("id laporan") || h.includes("task id") || h.includes("id tugas"));
-        } else if (t === "ulp" || t === "ulp id" || t === "ulpid") {
-          idx = row.findIndex(h => h === "ulp" || h === "ulpid" || h === "ulp_id" || h === "ulp id" || h.includes("ulp") || h === "unit" || h === "posko" || h.includes("posko"));
-        } else if (t === "apkt status" || t === "status apkt") {
-          idx = row.findIndex(h => h.toLowerCase().includes("status") && h.toLowerCase().includes("apkt"));
-        } else if (t === "nama regu") {
-          idx = row.findIndex(h => h.includes("regu") || h.includes("team"));
-        } else if (t === "rating") {
-          idx = row.findIndex(h => h === "rating" || h.includes("bintang") || h.includes("skor") || h.startsWith("star"));
-        } else if (t === "check in petugas") {
-          idx = row.findIndex(h => h.includes("check in") && h.includes("petugas"));
-        } else if (t === "tgl penugasan regu") {
-          idx = row.findIndex(h => h === "tgl penugasan regu" || (h.includes("tgl") && (h.includes("penugasan") || h.includes("assign"))));
-        } else if (t === "tgl dalam perjalanan") {
-          idx = row.findIndex(h => h === "tgl dalam perjalanan" || (h.includes("tgl") && h.includes("perjalanan")));
-        } else if (t === "tgl nyala") {
-          idx = row.findIndex(h => h === "tgl nyala" || (h.includes("tgl") && h.includes("nyala")));
-        } else if (t === "check out petugas") {
-          idx = row.findIndex(h => h.includes("check out") && h.includes("petugas"));
-        } else if (t === "tgl pengerjaan") {
-          idx = row.findIndex(h => h.includes("tgl") && h.includes("pengerjaan"));
-        } else if (t === "tgl selesai") {
-          idx = row.findIndex(h => h.includes("tgl") && h.includes("selesai"));
-        } else if (t === "sumber laporan") {
-          idx = row.findIndex(h => h.includes("sumber") && (h.includes("lapor") || h.includes("src")));
-        } else if (t === "rpt") {
-          idx = row.findIndex(h => h === "rpt" || h.toLowerCase().includes("rpt"));
-        } else if (t === "rct") {
-          idx = row.findIndex(h => h === "rct" || h.toLowerCase().includes("rct"));
-        }
-        return idx;
-      });
+    const scanLimit = Math.min(rows.length, 30);
+    for (let r = 0; r < scanLimit; r++) {
+      if (!Array.isArray(rows[r])) continue;
+      const row = rows[r].map((h: any) => this.cleanHeaderCell(h));
+      const nonEmptyCells = row.filter((c) => c !== "").length;
+      if (nonEmptyCells === 0) continue;
 
-      const matchedIndices = new Set(indices.filter(i => i !== -1));
+      const indices = targets.map((target) => this.matchHeaderColumn(row, target));
+      const matchedIndices = new Set(indices.filter((i) => i !== -1));
       const matches = matchedIndices.size;
-      
+
       if (matches > maxMatches) {
         maxMatches = matches;
         bestRowIdx = r;
         bestIndices = indices;
       }
-      if (matches >= targets.length - 1) break;
+      if (matches === targets.length) break;
     }
-    
-    return maxMatches > 0 ? { headerRowIdx: bestRowIdx, colIndices: bestIndices } : { headerRowIdx: -1, colIndices: targets.map(() => -1) };
+
+    return maxMatches > 0
+      ? { headerRowIdx: bestRowIdx, colIndices: bestIndices }
+      : { headerRowIdx: -1, colIndices: targets.map(() => -1) };
   }
 
   private static isValidRegu(ulpName: string, reguValue: string): boolean {
     const ulpToReguMap: Record<string, string> = {
-      "PADANG": "PADANG",
-      "SIJUNJUNG": "SIJUNJUNG",
-      "SAWAHLUNTO": "SAWAH LUNTO",
-      "SILUNGKANG": "SILUNGKANG",
-      "MUARALABUH": "MUARA LABUH",
-      "SITIUNG": "SITIUNG",
-      "SINGKARAK": "SINGKARAK",
-      "KAYUARO": "KAYU ARO",
-      "SUNGAIRUMBAI": "SUNGAI RUMBAI"
+      PADANG: "PADANG",
+      SIJUNJUNG: "SIJUNJUNG",
+      SAWAHLUNTO: "SAWAH LUNTO",
+      SILUNGKANG: "SILUNGKANG",
+      MUARALABUH: "MUARA LABUH",
+      SITIUNG: "SITIUNG",
+      SINGKARAK: "SINGKARAK",
+      KAYUARO: "KAYU ARO",
+      SUNGAIRUMBAI: "SUNGAI RUMBAI",
     };
     const nUlp = this.normalizeForMatch(ulpName);
     const nRegu = this.normalizeForMatch(reguValue);
     const expectedRegu = ulpToReguMap[nUlp];
-    if (!expectedRegu) return true; 
+    if (!expectedRegu) return true;
     return nRegu === this.normalizeForMatch(expectedRegu);
   }
 
   static async triggerAppsScriptSync(): Promise<boolean> {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 5_000);
     try {
-      const url = (import.meta as any).env?.VITE_APPS_SCRIPT_URL || "https://script.google.com/macros/s/AKfycbwE-W6RAONGfJFCchZFL6FjBFpK25S1tA6cJQhdrVjkz5eLIYcR2rWCFdriakC7tpakmw/exec";
-      await fetch(url, { method: "GET", mode: "no-cors", cache: "no-store" });
+      const url =
+        (import.meta as any).env?.VITE_APPS_SCRIPT_URL ||
+        "https://script.google.com/macros/s/AKfycbwE-W6RAONGfJFCchZFL6FjBFpK25S1tA6cJQhdrVjkz5eLIYcR2rWCFdriakC7tpakmw/exec";
+      await fetch(url, {
+        method: "GET",
+        mode: "no-cors",
+        cache: "no-store",
+        signal: controller.signal,
+      });
       return true;
-    } catch (error) {
-      console.error("Error triggering Apps Script Sync:", error);
+    } catch {
       return false;
+    } finally {
+      clearTimeout(timeoutId);
     }
   }
 
   static async fetchData(startDate?: string, endDate?: string, selectedUlp?: string, bypassCache = false): Promise<DashboardData> {
-    if (bypassCache) {
-      this.rawDataCache = null;
-      this.petugasCache = null;
-      this.ulpCache = null;
-      this.dateFilteredCache = null;
-    }
-
     const allRegusInUlp = new Map<string, Set<string>>(); // ULP -> Set of Regus
 
     const now = Date.now();
-    let woRows: any[][], poRows: any[][], petugasRows: any[][], ulpRows: any[][], poskoRows: any[][], ratingRows: any[][], cctvDataRows: any[][] = [], reguRows: any[][] = [], anomaliRows: any[][] = [];
+    let woRows: any[][],
+      poRows: any[][],
+      petugasRows: any[][],
+      ulpRows: any[][],
+      poskoRows: any[][],
+      ratingRows: any[][],
+      cctvDataRows: any[][] = [],
+      reguRows: any[][] = [],
+      anomaliRows: any[][] = [];
+    let staleSheets: string[] = [];
+    let syncWarning: string | undefined;
     const woOverSlaRptList: any[][] = [];
 
-    // 1. DATA ACQUISITION (Cached or Fresh)
-    const canUseRawCache = !bypassCache && this.rawDataCache && (now - this.rawDataCache.timestamp < 30000);
+    // 1. DATA ACQUISITION (Memory Cache, IndexedDB-backed resilience, atomic XLSX or resilient GViz CSV)
+    const canUseRawCache =
+      !bypassCache &&
+      this.rawDataCache &&
+      now - this.rawDataCache.timestamp < 30_000 &&
+      (this.hasMeaningfulRows(this.rawDataCache.data.woRows) || this.hasMeaningfulRows(this.rawDataCache.data.poRows));
 
     if (canUseRawCache) {
       const cached = this.rawDataCache!.data;
@@ -456,71 +1251,113 @@ export class GoogleSheetsService {
       cctvDataRows = cached.cctvDataRows || [];
       reguRows = cached.reguRows || [];
       anomaliRows = cached.anomaliRows || [];
+      staleSheets = this.rawDataCache!.staleSheets;
+      syncWarning = this.rawDataCache!.syncWarning;
     } else {
-      if (!this.inFlightFetchPromise) {
-        this.inFlightFetchPromise = (async () => {
-          const [w, p, pet, u, pos, r, c, reg, anom] = await Promise.all([
-            this.fetchSheetDataRaw("WO"),
-            this.fetchSheetDataRaw("PO"),
-            this.petugasCache ? Promise.resolve(this.petugasCache) : this.fetchSheetDataRaw("PETUGAS").then(data => { this.petugasCache = data; return data; }),
-            this.ulpCache ? Promise.resolve(this.ulpCache) : this.fetchSheetDataRaw("ULP").then(data => { this.ulpCache = data; return data; }),
-            this.fetchSheetDataRaw("POSKO"),
-            this.fetchSheetDataRaw("RATING"),
-            this.fetchSheetDataRaw("CCTV_DATA").catch(() => []),
-            this.fetchSheetDataRaw("REGU").catch(() => []),
-            this.fetchSheetDataRaw("ANOMALI").catch(() => []),
-          ]);
-          return {
-            woRows: w,
-            poRows: p,
-            petugasRows: pet,
-            ulpRows: u,
-            poskoRows: pos,
-            ratingRows: r,
-            cctvDataRows: c,
-            reguRows: reg,
-            anomaliRows: anom
-          };
-        })().finally(() => {
-          this.inFlightFetchPromise = null;
-        });
+      if (bypassCache) {
+        // Bump generation so a stale hanging request cannot overwrite this fresh sync
+        this.fetchGeneration++;
+        this.inFlightFetch = null;
+        this.rawDataCache = null;
+        this.xlsxDisabledUntil = 0;
       }
 
-      const fetched = await this.inFlightFetchPromise;
-      woRows = fetched.woRows;
-      poRows = fetched.poRows;
-      petugasRows = fetched.petugasRows;
-      ulpRows = fetched.ulpRows;
-      poskoRows = fetched.poskoRows;
-      ratingRows = fetched.ratingRows;
-      cctvDataRows = fetched.cctvDataRows || [];
-      reguRows = fetched.reguRows || [];
-      anomaliRows = fetched.anomaliRows || [];
+      if (!this.inFlightFetch) {
+        const gen = this.fetchGeneration;
+        const promise = this.acquireAllSheets(bypassCache, gen).finally(() => {
+          if (this.inFlightFetch && this.inFlightFetch.gen === gen) {
+            this.inFlightFetch = null;
+          }
+        });
+        this.inFlightFetch = { gen, promise };
+      }
 
-      if (woRows.length > 0 || poRows.length > 0) {
+      const activeGen = this.inFlightFetch.gen;
+      const result = await this.inFlightFetch.promise;
+      woRows = result.data.woRows;
+      poRows = result.data.poRows;
+      petugasRows = result.data.petugasRows;
+      ulpRows = result.data.ulpRows;
+      poskoRows = result.data.poskoRows;
+      ratingRows = result.data.ratingRows;
+      cctvDataRows = result.data.cctvDataRows || [];
+      reguRows = result.data.reguRows || [];
+      anomaliRows = result.data.anomaliRows || [];
+      staleSheets = result.staleSheets;
+      syncWarning = result.syncWarning;
+
+      if (activeGen === this.fetchGeneration && (this.hasMeaningfulRows(woRows) || this.hasMeaningfulRows(poRows))) {
         this.rawDataCache = {
-          data: { woRows, poRows, petugasRows, ulpRows, poskoRows, ratingRows, cctvDataRows, reguRows, anomaliRows },
-          timestamp: Date.now()
+          data: result.data,
+          timestamp: Date.now(),
+          staleSheets,
+          syncWarning,
         };
-        // Reset date cache because raw data changed
-        this.dateFilteredCache = null;
       }
     }
 
     const validRegusSet = new Set<string>();
+    // Data pendukung tabel REKAPITULASI KINERJA PER REGU dan kolom REGU
+    type Stat = { total: number; cctv: number };
+    const allWoRows: any[][] = [];
+    const allPoRows: any[][] = [];
+    const reguWoStats = new Map<string, Stat>();
+    const reguPoStats = new Map<string, Stat>();
+    const reguUlpCounts = new Map<string, Map<string, number>>();
+    const officerReguCounts = new Map<string, Map<string, number>>();
+    const reguDisplayMap = new Map<string, string>();
+    const reguSheetUlpId = new Map<string, string>();
+
     if (reguRows && reguRows.length > 0) {
-      reguRows.forEach((row) => {
-        if (!row) return;
-        row.forEach(cell => {
-          const val = String(cell || "").trim();
+      const { headerRowIdx: reguHeaderIdx, colIndices: reguCols } = this.findHeaderAndCols(reguRows, ["nama regu", "name", "ulp id", "ulp"]);
+      const reguDataStart = reguHeaderIdx !== -1 ? reguHeaderIdx + 1 : 0;
+      const nameIdx = reguCols[0] !== -1 ? reguCols[0] : reguCols[1];
+      const ulpIdIdx = reguCols[2] !== -1 ? reguCols[2] : reguCols[3];
+
+      if (nameIdx !== -1) {
+        reguRows.slice(reguDataStart).forEach((row) => {
+          if (!Array.isArray(row)) return;
+          const rawName = String(row[nameIdx] || "").trim();
+          if (!rawName) return;
+          const display = rawName.toUpperCase().replace(/\s+/g, " ");
+          const key = display.replace(/\s+/g, "");
+          if (!key || key === "NAMAREGU" || key === "REGU" || key === "NAME") return;
+          validRegusSet.add(key);
+          reguDisplayMap.set(key, display);
+          if (ulpIdIdx !== -1 && row[ulpIdIdx] !== undefined) {
+            reguSheetUlpId.set(key, String(row[ulpIdIdx] || "").trim());
+          }
+        });
+      } else {
+        // Fallback when REGU sheet has a single list column without header
+        reguRows.slice(reguDataStart).forEach((row) => {
+          if (!Array.isArray(row)) return;
+          const val = String(row[0] || "").trim();
           if (!val) return;
           const upper = val.toUpperCase();
           if (upper === "NAMA REGU" || upper === "REGU" || upper === "ID" || upper === "NO" || upper === "NAMA_REGU") return;
           validRegusSet.add(upper.replace(/\s+/g, ""));
         });
-      });
+      }
     }
     const hasValidRegus = validRegusSet.size > 0;
+
+    const bump = (map: Map<string, Map<string, number>>, key: string, sub: string) => {
+      if (!map.has(key)) map.set(key, new Map());
+      const inner = map.get(key)!;
+      inner.set(sub, (inner.get(sub) || 0) + 1);
+    };
+    const mostFrequent = (counts?: Map<string, number>) =>
+      counts ? [...counts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] : undefined;
+
+    const addReguRow = (stats: Map<string, Stat>, regu: string, raw: string, officerKey: string, ulp: string, isCctv: boolean) => {
+      if (!regu || regu === "UNKNOWN" || regu === "NAMAREGU") return;
+      if (!reguDisplayMap.has(regu)) reguDisplayMap.set(regu, raw.toUpperCase().replace(/\s+/g, " ").trim());
+      const s = stats.get(regu) || { total: 0, cctv: 0 };
+      stats.set(regu, { total: s.total + 1, cctv: s.cctv + (isCctv ? 1 : 0) });
+      bump(reguUlpCounts, regu, ulp);
+      if (officerKey) bump(officerReguCounts, officerKey, reguDisplayMap.get(regu)!);
+    };
 
     const dynamicUlpsList: string[] = [];
     const ulpMap = new Map<string, string>();
@@ -781,9 +1618,9 @@ export class GoogleSheetsService {
     const ulpWoRawStats = new Map<string, { total: number; cctv: number }>();
 
     woRows.slice(woDataStart).forEach((row) => {
-      if (!row || row.length < 3) return;
+      if (!Array.isArray(row) || row.length < 3) return;
       
-      const rawReportId = String(row[woIdIdx] || row[13] || "").trim();
+      const rawReportId = String(woIdIdx !== -1 ? (row[woIdIdx] || "") : (row[13] || "")).trim();
       const reportId = this.normalizeForMatch(rawReportId);
       if (!reportId) return;
 
@@ -832,15 +1669,15 @@ export class GoogleSheetsService {
       const isCctv = cctvVal.includes("CCTV");
 
       let rpt = -1;
-      if (woRptIdx !== -1 && row[woRptIdx]) {
-        const val = parseFloat(String(row[woRptIdx]).replace(",", "."));
-        if (!isNaN(val)) rpt = val;
+      if (woRptIdx !== -1 && row[woRptIdx] !== undefined) {
+        const val = this.parseNumericValue(row[woRptIdx]);
+        if (val !== null) rpt = val;
       }
 
       let rctVal = -1;
-      if (woRctIdx !== -1 && row[woRctIdx]) {
-        const val = parseFloat(String(row[woRctIdx]).replace(",", "."));
-        if (!isNaN(val)) rctVal = val;
+      if (woRctIdx !== -1 && row[woRctIdx] !== undefined) {
+        const val = this.parseNumericValue(row[woRctIdx]);
+        if (val !== null) rctVal = val;
       }
 
       const sourceRaw = woSourceIdx !== -1 && woSourceIdx < row.length ? String(row[woSourceIdx] || "").trim().toUpperCase() : "";
@@ -851,9 +1688,9 @@ export class GoogleSheetsService {
       const isSelesai = apktStatus === "SELESAI";
       
       let durasiWo = rpt;
-      if (woDurasiWoIdx !== -1 && row[woDurasiWoIdx]) {
-        const val = parseFloat(String(row[woDurasiWoIdx]).replace(",", "."));
-        if (!isNaN(val)) durasiWo = val;
+      if (woDurasiWoIdx !== -1 && row[woDurasiWoIdx] !== undefined) {
+        const val = this.parseNumericValue(row[woDurasiWoIdx]);
+        if (val !== null) durasiWo = val;
       }
 
       // Format date/time columns for raw output
@@ -890,6 +1727,9 @@ export class GoogleSheetsService {
       const isUp3 = allUlps.includes(standardizedDisplayUlp);
 
       if (isUp3) {
+        allWoRows.push(rowToProcess);
+        addReguRow(reguWoStats, cleanRegu, reguValue, nameKeyForProper, standardizedDisplayUlp, isCctv);
+
         const raw = ulpWoRawStats.get(standardizedDisplayUlp) || { total: 0, cctv: 0 };
         ulpWoRawStats.set(standardizedDisplayUlp, { total: raw.total + 1, cctv: raw.cctv + (isCctv ? 1 : 0) });
       }
@@ -1120,7 +1960,7 @@ export class GoogleSheetsService {
 
     const poDataStart = poHeaderIdx !== -1 ? poHeaderIdx + 1 : 0;
     poRows.slice(poDataStart).forEach((row) => {
-      if (row.length <= poDateIdx) return;
+      if (!Array.isArray(row) || row.length <= poDateIdx) return;
       const rowDate = this.parseSheetDate(String(row[poDateIdx] || "").trim());
       if (!isWithinRange(rowDate)) return;
 
@@ -1168,6 +2008,13 @@ export class GoogleSheetsService {
 
       const cctvVal = row.length > poCctvIdx ? String(row[poCctvIdx] || "").trim().toUpperCase() : "";
       const isCctv = cctvVal.includes("CCTV");
+
+      if (targetUlp) {
+        const fullRow = [...row];
+        if (poNameIdx < fullRow.length) fullRow[poNameIdx] = properName;
+        allPoRows.push(fullRow);
+        addReguRow(reguPoStats, cleanRegu, reguValue, nameKeyForProper, targetUlp, isCctv);
+      }
 
       if (isUp3 && isFilteredForCctvTab && targetUlp) {
         const poRowProcessed = [...row];
@@ -1291,6 +2138,7 @@ export class GoogleSheetsService {
         return {
           no: index + 1,
           namaPetugas: officer.name,
+          regu: mostFrequent(officerReguCounts.get(nameKey)) || "-",
           ulp: ulpName,
           jumlahWoTotal: woStats.total,
           totalWoPakaiCctv: woStats.cctv,
@@ -1331,6 +2179,25 @@ export class GoogleSheetsService {
       return a.ulp.localeCompare(b.ulp);
     });
 
+    const reguKeys = new Set<string>([...reguDisplayMap.keys(), ...reguWoStats.keys(), ...reguPoStats.keys()]);
+    const reguPerformance: ReguPerformance[] = [...reguKeys].map(key => {
+      const wo = reguWoStats.get(key) || { total: 0, cctv: 0 };
+      const po = reguPoStats.get(key) || { total: 0, cctv: 0 };
+      const sheetId = reguSheetUlpId.get(key) || "";
+      const sheetUlp = sheetId ? getCanonicalUlpName(standardizeUlpName(ulpMap.get(sheetId) || sheetId)) : "";
+      return {
+        regu: reguDisplayMap.get(key) || key,
+        ulp: mostFrequent(reguUlpCounts.get(key)) || sheetUlp || "Unknown",
+        jumlahWoTotal: wo.total,
+        totalWoPakaiCctv: wo.cctv,
+        persenWo: calculatePercent(wo.cctv, wo.total),
+        jumlahPoTotal: po.total,
+        totalPoPakaiCctv: po.cctv,
+        persenPo: calculatePercent(po.cctv, po.total),
+        persenPenggunaanCctv: calculatePercent(wo.cctv + po.cctv, wo.total + po.total)
+      };
+    });
+
     const { headerRowIdx: cctvHeaderIdx, colIndices: cctvCols } = this.findHeaderAndCols(cctvDataRows, ["tgl", "tanggal", "date", "tgl lapor"]);
     const cctvDateIdx = cctvCols[0] !== -1 ? cctvCols[0] : (cctvCols[1] !== -1 ? cctvCols[1] : (cctvCols[2] !== -1 ? cctvCols[2] : (cctvCols[3] !== -1 ? cctvCols[3] : 0)));
     
@@ -1369,12 +2236,12 @@ export class GoogleSheetsService {
       ]);
       const aDataStart = anomaliHeaderIdx !== -1 ? anomaliHeaderIdx + 1 : 1;
       anomaliRows.slice(aDataStart).forEach(row => {
-        if (!row || row.length === 0) return;
-        const rowUlp = String(row[3] || (anomaliCols[3] !== -1 ? row[anomaliCols[3]] : "") || "").trim();
+        if (!Array.isArray(row) || row.length === 0) return;
+        const rowUlp = String((anomaliCols[3] !== -1 ? row[anomaliCols[3]] : row[3]) || "").trim();
         const standardizedRowUlp = getCanonicalUlpName(standardizeUlpName(rowUlp));
         if (targetUlpFilter && standardizedRowUlp !== targetUlpFilter) return;
 
-        const rowDateStr = String(row[1] || (anomaliCols[1] !== -1 ? row[anomaliCols[1]] : "") || "").trim();
+        const rowDateStr = String((anomaliCols[1] !== -1 ? row[anomaliCols[1]] : row[1]) || "").trim();
         const rowDate = this.parseSheetDate(rowDateStr);
         if (rowDate && !isWithinRange(rowDate)) return;
 
@@ -1448,6 +2315,8 @@ export class GoogleSheetsService {
         woLastDate: woLastDateVal,
         poRowsCount: poRowsCountVal,
         poLastDate: poLastDateVal,
+        syncWarning,
+        staleSheets,
       },
       allUlps,
       allPoskos: Array.from(allPoskosSet).sort(),
@@ -1482,6 +2351,7 @@ export class GoogleSheetsService {
       },
       officerPerformance: mappedCctvUsage.map(u => ({
         name: u.namaPetugas,
+        regu: u.regu,
         ulp: u.ulp,
         jumlahWoTotal: u.jumlahWoTotal,
         totalWoPakaiCctv: u.totalWoPakaiCctv,
@@ -1606,6 +2476,9 @@ export class GoogleSheetsService {
       cctvUsage: mappedCctvUsage,
       rawWoRows: rawWoRowsFull,
       rawPoRows: filteredPoRows,
+      reguPerformance,
+      allWoRows,
+      allPoRows,
       woHeaders: woRows[woHeaderIdx] || [],
       poHeaders: poRows[poHeaderIdx] || [],
       woIndices: { 
@@ -1613,9 +2486,9 @@ export class GoogleSheetsService {
         tglLapor: woDateIdx, tglPengerjaan: woTglPengerjaanIdx, tglSelesai: woTglSelesaiIdx,
         source: woSourceIdx, reporter: woReporterIdx, shift: woShiftIdx,
         rpt: woRptIdx, rct: woRctIdx,
-        apktNo: woIdIdx
+        apktNo: woIdIdx, regu: woReguIdx
       },
-      poIndices: { name: poNameIdx, ulp: poUlpIdx, cctv: poCctvIdx, id: poIdIdx },
+      poIndices: { name: poNameIdx, ulp: poUlpIdx, cctv: poCctvIdx, id: poIdIdx, regu: poReguIdx },
     };
   }
 }
